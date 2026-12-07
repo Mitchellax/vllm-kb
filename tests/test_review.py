@@ -13,12 +13,14 @@ from vllm_kb.review import (
     ReviewStore,
     api_configs,
     get_doc_verification_conn,
+    rename_tag,
     review_verification,
     seed_case_title_flags,
     seed_verification_pending,
     probe_ocr_connectivity,
     update_config_json,
 )
+from vllm_kb.review_tags import check_rename_consistency, migrate_tag_domain
 from vllm_kb.secrets import load_secrets, save_secret, secrets_path
 
 
@@ -987,6 +989,342 @@ class TestOcrConnectivity(unittest.TestCase):
     def test_paddle_local(self, _m):
         r = probe_ocr_connectivity(self._cfg_with_image(ocr_provider="paddle"))
         self.assertTrue(r["ok"])
+
+
+class TestVerificationOnDemand(unittest.TestCase):
+    """verification_pending 按需生成（v2 §4.3）：queried/new/cold-sample/存量收缩四路径
+    + doc_query_stats 缺表退化 + 表格文件聚合语义保持。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = AppConfig.model_validate({
+            "embedding": {"provider": "echo", "dimensions": 8},
+            "confidence": {"telemetry_path": str(self.root / "telemetry.sqlite3")},
+            "storage": {"vector_backend": "python",
+                        "sqlite_path": str(self.root / "kb.sqlite3"),
+                        "canonical_file": str(self.root / "canonical.jsonl"),
+                        "review_path": str(self.root / "review.sqlite3")},
+        })
+        self.store = ReviewStore(self.root / "review.sqlite3")
+        conn = sqlite3.connect(self.root / "kb.sqlite3")
+        conn.executescript(
+            "CREATE TABLE docs (source_id TEXT PRIMARY KEY, source_type TEXT, title TEXT,"
+            " component TEXT, url TEXT, status TEXT, resolved_at TEXT, extra TEXT, reliability REAL)"
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _add_docs(self, sids: list[str], sha: str = "a" * 64,
+                  stype: str = "doc_markdown") -> None:
+        conn = sqlite3.connect(self.root / "kb.sqlite3")
+        for sid in sids:
+            conn.execute("INSERT OR REPLACE INTO docs VALUES(?,?,?,?,?,?,?,?,?)",
+                         (sid, stype, sid, "", "", None, None,
+                          json.dumps({"verification": "unverified",
+                                      "asset": {"sha256": sha}}), 0.5))
+        conn.commit()
+        conn.close()
+
+    def _set_stats(self, hits: dict[str, int]) -> None:
+        """doc_query_stats 建在 telemetry 库（生产由 build_feedback 聚合产出）。"""
+        conn = sqlite3.connect(self.root / "telemetry.sqlite3")
+        conn.execute("CREATE TABLE IF NOT EXISTS doc_query_stats (doc_id TEXT PRIMARY KEY,"
+                     " hit_count INTEGER, miss_count INTEGER, last_hit TEXT)")
+        conn.executemany("INSERT OR REPLACE INTO doc_query_stats VALUES(?,?,?,?)",
+                         [(k, v, 0, "") for k, v in hits.items()])
+        conn.commit()
+        conn.close()
+
+    def _status(self) -> dict[str, str]:
+        return {i["item_ref"]: i["status"]
+                for i in self.store.list_items(category="verification_pending", limit=100000)}
+
+    def test_queried_top_n_kept_others_shrunk(self):
+        """(a) 被查询命中的文档保序入队/保留；未命中的存量 pending 项收缩为 ignored。"""
+        from vllm_kb.review import _cold_sample_hit
+
+        sids = ["md:hot", "md:warm", "md:cold"] + [
+            f"md:f{i}" for i in range(6) if not _cold_sample_hit(f"md:f{i}")]
+        self._add_docs(sids)
+        for sid in sids:
+            self.store.add_item("verification_pending", sid, {})
+        self._set_stats({"md:hot": 100, "md:warm": 5})
+        seed_verification_pending(self.cfg, self.store)
+        st = self._status()
+        self.assertEqual(st["md:hot"], "pending")
+        self.assertEqual(st["md:warm"], "pending")
+        self.assertEqual(st["md:cold"], "ignored")     # 未查询 → 收缩
+        for sid in sids[3:]:
+            self.assertEqual(st[sid], "ignored", sid)  # 未查询且未抽样 → 收缩
+
+    def test_new_docs_added_only_once(self):
+        """(b) 从未入队的 unverified 文档入队；已入队的不再重复入队（二轮收缩/抽样除外）。"""
+        from vllm_kb.review import _cold_sample_hit
+
+        self._add_docs(["md:n1", "md:n2"])
+        self.assertEqual(seed_verification_pending(self.cfg, self.store), 2)
+        self.assertEqual(seed_verification_pending(self.cfg, self.store), 0)
+        st = self._status()
+        for sid in ("md:n1", "md:n2"):
+            # 未查询：二轮收缩为 ignored；恰被 5% 冷门抽样命中则保持 pending（确定性）
+            self.assertEqual(st[sid], "pending" if _cold_sample_hit(sid) else "ignored", sid)
+
+    def test_cold_sample_reactivates_deterministically(self):
+        """(c) 冷门抽样：ignored 且未被查询的文档按 sha(source_id) 确定性抽 5%（上限 20）。"""
+        from vllm_kb.review import _VERIF_COLD_CAP, _cold_sample_hit
+
+        sids = [f"md:s{i}" for i in range(40)]
+        self._add_docs(sids)
+        for sid in sids:
+            self.store.add_item("verification_pending", sid, {})
+            self.store.set_status_by_ref("verification_pending", sid, "ignored")
+        seed_verification_pending(self.cfg, self.store)
+        expected = sorted(s for s in sids if _cold_sample_hit(s))[:_VERIF_COLD_CAP]
+        st = self._status()
+        reactivated = {s for s, v in st.items() if v == "pending"}
+        self.assertEqual(reactivated, set(expected))
+        self.assertTrue(0 < len(expected) <= _VERIF_COLD_CAP)
+
+    def test_missing_stats_degrades(self):
+        """doc_query_stats 缺表/为空 → (a) 跳过、不崩溃，(b)/(c) 照常。"""
+        self._add_docs(["md:x"])
+        # telemetry 库不存在；review 库有（空的）doc_query_stats 表 → 视为无数据
+        self.assertEqual(seed_verification_pending(self.cfg, self.store), 1)
+        self.assertEqual(seed_verification_pending(self.cfg, self.store), 0)
+        self.assertEqual(self._status()["md:x"], "ignored")   # 未查询未抽样 → 收缩
+
+    def test_excel_file_grouping_and_queried_row(self):
+        """doc_excel 按文件聚合语义保持；(a) 行被查询命中 → 文件级项资格恢复。"""
+        from vllm_kb.review import _cold_sample_hit
+
+        rows = ["excel:表:Sheet1:1", "excel:表:Sheet1:2"]
+        sids = rows + [m for m in ("md:a", "md:b", "md:c", "md:d")
+                       if not _cold_sample_hit(m)]
+        self._add_docs(rows, sha="f" * 64, stype="doc_excel")
+        self._add_docs([m for m in sids if not m.startswith("excel:")])
+        for sid in sids:
+            self.store.add_item("verification_pending", sid, {})
+            self.store.set_status_by_ref("verification_pending", sid, "ignored")
+        # 新内容（新 sha）→ 新文件级 ref；旧行项忽略资格由 sweep 处理，这里只看新 ref
+        new_sha = "9" * 64
+        conn = sqlite3.connect(self.root / "kb.sqlite3")
+        for sid in rows:
+            ex = json.loads(conn.execute("SELECT extra FROM docs WHERE source_id=?",
+                                         (sid,)).fetchone()[0])
+            ex["asset"]["sha256"] = new_sha
+            conn.execute("UPDATE docs SET extra=? WHERE source_id=?",
+                         (json.dumps(ex, ensure_ascii=False), sid))
+        conn.commit()
+        conn.close()
+        seed_verification_pending(self.cfg, self.store)
+        st = self._status()
+        ref = f"excelfile:表:{new_sha[:8]}"
+        self.assertEqual(st[ref], "pending")           # 内容变更 = 新 ref = 本轮新发现
+        items = {i["item_ref"]: i for i in self.store.list_items(category="verification_pending")}
+        self.assertEqual(items[ref]["payload"]["row_count"], 2)
+        self.assertEqual([r["source_id"] for r in items[ref]["payload"]["rows"]], rows)
+
+
+class TestRenameMigrationChecks(unittest.TestCase):
+    """rename(migrate_existing=True) 的一致性检验三查；失败不回滚（append-only）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = AppConfig.model_validate({
+            "embedding": {"provider": "echo", "dimensions": 8},
+            "confidence": {"telemetry_path": str(self.root / "telemetry.sqlite3")},
+            "storage": {"vector_backend": "python",
+                        "sqlite_path": str(self.root / "kb.sqlite3"),
+                        "canonical_file": str(self.root / "canonical.jsonl"),
+                        "review_path": str(self.root / "review.sqlite3")},
+        })
+        self.cfg_path = self.root / "config.json"
+        self.cfg_path.write_text(json.dumps({
+            "tags": {"registry": [{"name": "旧词", "tier": "purpose"}]},
+        }, ensure_ascii=False), encoding="utf-8")
+        self.kb = self.root / "kb.sqlite3"
+        conn = sqlite3.connect(self.kb)
+        conn.executescript(
+            "CREATE TABLE docs (source_id TEXT PRIMARY KEY, source_type TEXT, title TEXT,"
+            " component TEXT, url TEXT, status TEXT, resolved_at TEXT, extra TEXT,"
+            " reliability REAL, tags TEXT);"
+            "CREATE TABLE doc_tags (source_id TEXT PRIMARY KEY, auto_snapshot TEXT,"
+            " excluded TEXT, manual TEXT, updated_at TEXT, reviewer TEXT)"
+        )
+        conn.execute("INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     ("md:a", "doc_markdown", "A", "", "", None, None, "{}", 0.5,
+                      json.dumps(["旧词"], ensure_ascii=False)))
+        conn.execute("INSERT INTO doc_tags VALUES(?,?,?,?,?,?)",
+                     ("md:a", json.dumps(["旧词"], ensure_ascii=False),
+                      json.dumps([], ensure_ascii=False),
+                      json.dumps(["旧词"], ensure_ascii=False), "", ""))
+        conn.commit()
+        conn.close()
+        self.store = ReviewStore(self.root / "review.sqlite3")
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_migrate_existing_checks_ok(self):
+        r = rename_tag(self.cfg, "旧词", "新词", self.kb, config_path=self.cfg_path,
+                       migrate_existing=True)
+        self.assertTrue(r["checks"]["ok"])
+        self.assertEqual(r["checks"]["residual"], [])
+        self.assertEqual(r["checks"]["cycles"], [])
+        self.assertTrue(r["checks"]["registry_ok"])
+        self.assertEqual(r["checks"]["registry_entry"], {"name": "新词", "tier": "purpose"})
+        self.assertEqual(r["docs_updated"], 3)   # docs.tags + doc_tags.manual + auto_snapshot
+        conn = sqlite3.connect(self.kb)
+        try:
+            tags = json.loads(conn.execute("SELECT tags FROM docs").fetchone()[0])
+            manual = json.loads(conn.execute("SELECT manual FROM doc_tags").fetchone()[0])
+            snap = json.loads(conn.execute("SELECT auto_snapshot FROM doc_tags").fetchone()[0])
+        finally:
+            conn.close()
+        self.assertEqual((tags, manual, snap), (["新词"], ["新词"], ["新词"]))
+
+    def test_residual_reported_without_rollback(self):
+        rename_tag(self.cfg, "旧词", "新词", self.kb, config_path=self.cfg_path,
+                   migrate_existing=True)
+        # 事后残留（如其它写路径漏改）：检验须点名 source_id 并判 fail，但不回滚词典
+        conn = sqlite3.connect(self.kb)
+        conn.execute("UPDATE doc_tags SET auto_snapshot=? WHERE source_id='md:a'",
+                     (json.dumps(["旧词"], ensure_ascii=False),))
+        conn.commit()
+        conn.close()
+        checks = check_rename_consistency(self.store.db_path, self.kb, "旧词", "新词", "purpose")
+        self.assertFalse(checks["ok"])
+        self.assertIn("md:a(doc_tags.auto_snapshot)", checks["residual"])
+        conn = sqlite3.connect(self.store.db_path)
+        try:
+            names = {r[0] for r in conn.execute("SELECT name FROM tag_registry").fetchall()}
+            amap = dict(conn.execute("SELECT alias, canonical FROM tag_aliases").fetchall())
+        finally:
+            conn.close()
+        self.assertEqual(names, {"新词"})               # 不回滚
+        self.assertEqual(amap, {"旧词": "新词"})        # 别名仍在（向前生效兜底）
+
+    def test_alias_cycle_reported(self):
+        """(b) tag_aliases 有环（old→new→old）→ 检验点名环路径。"""
+        rename_tag(self.cfg, "旧词", "新词", self.kb, config_path=self.cfg_path,
+                   migrate_existing=True)
+        conn = sqlite3.connect(self.store.db_path)
+        conn.execute("INSERT OR REPLACE INTO tag_aliases(alias, canonical) VALUES('新词','旧词')")
+        conn.commit()
+        conn.close()
+        checks = check_rename_consistency(self.store.db_path, self.kb, "旧词", "新词", "purpose")
+        self.assertFalse(checks["ok"])
+        self.assertTrue(checks["cycles"])
+        self.assertIn("旧词", checks["cycles"][0])
+        self.assertIn("新词", checks["cycles"][0])
+
+    def test_tier_mismatch_reported(self):
+        """(c) 新名 tier 与旧名不一致（被外部改动）→ 检验失败点名。"""
+        rename_tag(self.cfg, "旧词", "新词", self.kb, config_path=self.cfg_path,
+                   migrate_existing=True)
+        conn = sqlite3.connect(self.store.db_path)
+        conn.execute("UPDATE tag_registry SET tier='domain' WHERE name='新词'")
+        conn.commit()
+        conn.close()
+        checks = check_rename_consistency(self.store.db_path, self.kb, "旧词", "新词", "purpose")
+        self.assertFalse(checks["ok"])
+        self.assertFalse(checks["registry_ok"])
+
+
+class TestTagDomainMigration(unittest.TestCase):
+    """A1 存量迁移幂等：config registry → tag_registry；已终态候选 → tag_candidates；
+    manual.json 一次性导入后归档 .imported。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = AppConfig.model_validate({
+            "embedding": {"provider": "echo", "dimensions": 8},
+            "confidence": {"telemetry_path": str(self.root / "telemetry.sqlite3")},
+            "storage": {"vector_backend": "python",
+                        "sqlite_path": str(self.root / "kb.sqlite3"),
+                        "canonical_file": str(self.root / "canonical.jsonl"),
+                        "review_path": str(self.root / "review.sqlite3")},
+        })
+        self.cfg_path = self.root / "config.json"
+        self.cfg_path.write_text(json.dumps({
+            "tags": {"registry": [{"name": "甲词", "tier": "domain"},
+                                  {"name": "乙词", "tier": "purpose"}]},
+        }, ensure_ascii=False), encoding="utf-8")
+        self.manual = self.root / "tag_candidates_manual.json"
+        self.manual.write_text(json.dumps([
+            {"doc_id": "md:a", "title": "A",
+             "candidates": [{"name": "手册词", "score": 0.2, "tier": "domain"}]},
+            {"doc_id": "md:b", "title": "B",
+             "candidates": [{"name": "手册词", "score": 0.1, "tier": "domain"}]},
+        ], ensure_ascii=False), encoding="utf-8")
+        self.store = ReviewStore(self.root / "review.sqlite3")
+        # 存量候选：已采纳 / 已忽略（approved）+ 一条活 pending（不迁）
+        self.store.add_item("tag_candidate", "tag:已采纳词",
+                            {"candidate": "已采纳词", "doc_count": 1,
+                             "docs": [{"source_id": "md:a"}]})
+        it = next(i for i in self.store.list_items(category="tag_candidate")
+                  if i["item_ref"] == "tag:已采纳词")
+        self.store.review(it["id"], "approved", "alice", {"action": "adopt"})
+        self.store.add_item("tag_candidate", "tag:已忽略词", {"candidate": "已忽略词",
+                                                              "doc_count": 1})
+        it = next(i for i in self.store.list_items(category="tag_candidate")
+                  if i["item_ref"] == "tag:已忽略词")
+        self.store.review(it["id"], "approved", "bob", {"action": "ignore"})
+        self.store.add_item("tag_candidate", "tag:活词", {"candidate": "活词", "doc_count": 1})
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _rows(self):
+        conn = sqlite3.connect(self.store.db_path)
+        try:
+            reg = {r[0]: r[1] for r in
+                   conn.execute("SELECT name, tier FROM tag_registry").fetchall()}
+            cand = {r[0]: (r[1], r[2], r[3])
+                    for r in conn.execute("SELECT tag_key, status, decided_by, decided_as "
+                                          "FROM tag_candidates").fetchall()}
+        finally:
+            conn.close()
+        return reg, cand
+
+    def test_migrate_once_and_idempotent(self):
+        out = migrate_tag_domain(self.cfg, self.store, config_path=self.cfg_path,
+                                 manual_path=self.manual)
+        self.assertEqual(out, {"registry": 2, "candidates": 1, "manual": 1})
+        reg, cand = self._rows()
+        self.assertEqual(reg, {"甲词": "domain", "乙词": "purpose"})
+        # status 映射（无收件箱行时）：approved→adopted（decided_as 保留原始动作语义）；
+        # 运行期已沉淀的负决策行（reject → rejected）比迁移映射更新，跳过不覆盖
+        self.assertEqual(cand["已采纳词"], ("adopted", "alice", "adopt"))
+        self.assertEqual(cand["已忽略词"], ("rejected", "bob", "ignore"))
+        self.assertNotIn("活词", cand)
+        # manual.json 导入：按 tag_key 聚合、status=pending、doc_refs 记提及文档
+        self.assertEqual(cand["手册词"][0], "pending")
+        conn = sqlite3.connect(self.store.db_path)
+        try:
+            refs = json.loads(conn.execute("SELECT doc_refs FROM tag_candidates "
+                                           "WHERE tag_key='手册词'").fetchone()[0])
+        finally:
+            conn.close()
+        self.assertEqual(refs, ["md:a", "md:b"])
+        self.assertTrue((self.root / "tag_candidates_manual.json.imported").exists())
+        self.assertFalse(self.manual.exists())
+        # 幂等：目标表非空则全部跳过；归档文件不在场
+        out2 = migrate_tag_domain(self.cfg, self.store, config_path=self.cfg_path,
+                                  manual_path=self.manual)
+        self.assertEqual(out2, {"registry": 0, "candidates": 0, "manual": 0})
+        reg2, cand2 = self._rows()
+        self.assertEqual(len(reg2), 2)
+        self.assertEqual(len(cand2), 3)   # 采纳 + 忽略 + 手册词（无重复导入）
 
 
 if __name__ == "__main__":

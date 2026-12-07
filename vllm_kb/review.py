@@ -19,6 +19,26 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from .doc_kinds import EXTERNAL_DOC_TYPES
+from .review_tags import (
+    alias_add,
+    alias_map,
+    candidates_keys,
+    candidate_decide,
+    check_rename_consistency,
+    ensure_registry_bootstrapped,
+    ensure_review_v2_tables,
+    export_tags_config,
+    list_events,
+    load_query_stats,
+    log_event,
+    migrate_tag_domain,
+    registry_entry_by_key,
+    registry_entries,
+    registry_remove,
+    registry_set_tier,
+    registry_upsert,
+    role_of,
+)
 
 if TYPE_CHECKING:
     from .config import AppConfig
@@ -32,7 +52,7 @@ CATEGORIES = (
     "equivalence_candidate",  # 跨来源疑似同一问题（EQUIVALENT_TO 候选）
     "table_join_candidate",   # 表格行引用 GitHub 编号 join 候选
     "tag_candidate",          # 自动提取的未收录标签候选（采纳→入词典+打标；忽略不记录）
-    "source_withdraw",        # mirror 来源回撤自动删除（待实际删除列表可撤回；见 DESIGN-audited-git-source.md）
+    "source_withdraw",        # mirror 来源回撤自动删除（待实际删除列表可撤回；见 docs/archive/DESIGN-audited-git-source.md）
 )
 
 # 审核项状态机（审核人员无编辑权限，只有三类动作）：
@@ -41,9 +61,11 @@ CATEGORIES = (
 #   pending   -> deleted    删除：只删 kb.sqlite3 数据库记录，原始资产文件保留
 #                           （人工到"待实际删除"列表本地删除，可撤回）
 #   deleted   -> pending    撤回：恢复数据库记录，重新进入队列
-STATUSES = ("pending", "approved", "suspected", "deleted")
-# 队列排序权重：未审核最先，存疑其次，已处理最后
-_STATUS_ORDER = {"pending": 0, "suspected": 1, "approved": 2, "deleted": 3}
+#   ignored  <-> pending    队列按需生成（v2 §4.3）：不再满足入队资格的项自动收缩为
+#                           ignored（可筛选查看，冷门抽样命中/被查询会重新激活）
+STATUSES = ("pending", "approved", "suspected", "deleted", "ignored")
+# 队列排序权重：未审核最先，存疑其次，已处理最后（ignored 收缩项垫底）
+_STATUS_ORDER = {"pending": 0, "suspected": 1, "approved": 2, "deleted": 3, "ignored": 4}
 
 # 资产注册表（review.sqlite3，管理员侧）：资产路径**不进 canonical/检索库**（安全约束）；
 # 审核页显示/预览/待删除列表经 asset_id → rel_path 找回文件；检索 API 全程不碰审核库。
@@ -190,6 +212,9 @@ class ReviewStore:
         conn = self._connect()
         try:
             conn.executescript(_SCHEMA)
+            # A1 标签域统一存储 + 决策事件（幂等）：tag_registry / tag_aliases /
+            # tag_candidates / decision_events / doc_query_stats（见 review_tags.py）
+            ensure_review_v2_tables(conn)
             conn.commit()
         finally:
             conn.close()
@@ -306,7 +331,7 @@ class ReviewStore:
         if conds:
             sql += " WHERE " + " AND ".join(conds)
         sql += (" ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'suspected' THEN 1 "
-                "WHEN 'approved' THEN 2 ELSE 3 END, id DESC LIMIT ? OFFSET ?")
+                "WHEN 'approved' THEN 2 WHEN 'ignored' THEN 4 ELSE 3 END, id DESC LIMIT ? OFFSET ?")
         args += [int(limit), int(offset)]
         conn = self._connect()
         try:
@@ -342,6 +367,23 @@ class ReviewStore:
         try:
             cur = conn.execute("UPDATE review_items SET payload=? WHERE id=?",
                                (json.dumps(payload, ensure_ascii=False), int(item_id)))
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+    def set_status_by_ref(self, category: str, item_ref: str, status: str) -> bool:
+        """按 (category, item_ref) 直改状态（seed 按需生成：pending→ignored 收缩 /
+        ignored→pending 重新激活）。绕过 review() 的裁决语义——这是队列管理不是人工裁决，
+        不改 reviewed_at/reviewer，审计走批量汇总事件（queue_deprioritized）。"""
+        if status not in STATUSES:
+            raise ValueError(f"非法状态: {status}（支持 {STATUSES}）")
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "UPDATE review_items SET status=? WHERE category=? AND item_ref=?",
+                (status, category, item_ref),
+            )
             conn.commit()
             return cur.rowcount > 0
         finally:
@@ -383,9 +425,14 @@ class ReviewStore:
     def review(self, item_id: int, action: str, reviewer: str,
                result: Optional[dict] = None) -> bool:
         """提交标注（**不改原始内容**）：action ∈ approved（认证）| suspected（存疑）。
-        存疑项保留在队列、排未审核之后；删除走 mark_deleted（需 kb 路径）。"""
+        存疑项保留在队列、排未审核之后；删除走 mark_deleted（需 kb 路径）。
+
+        A1：result 字段仍写终态（前端 resultSummary 兼容），但**追加**决策事件
+        （append-only——覆盖 result 不再丢历史，reopen 不丢旧事件）。
+        """
         if action not in ("approved", "suspected"):
             raise ValueError(f"非法标注动作: {action}（支持 approved | suspected；删除走 mark_deleted）")
+        before = self.get_item(item_id)
         conn = self._connect()
         try:
             cur = conn.execute(
@@ -393,14 +440,55 @@ class ReviewStore:
                 (action, _now(), reviewer, json.dumps(result or {}, ensure_ascii=False), int(item_id)),
             )
             conn.commit()
-            return cur.rowcount > 0
+            ok = cur.rowcount > 0
         finally:
             conn.close()
+        if ok and before is not None:
+            res = result or {}
+            log_event(self, reviewer, role_of(reviewer), "item", str(item_id), action,
+                      before={"status": before["status"], "result": before["result"]},
+                      after={"status": action, "result": res},
+                      reason=str(res.get("reason") or res.get("action") or res.get("note") or ""))
+            self._log_candidate_decision(before, res, reviewer)
+        return ok
+
+    def _log_candidate_decision(self, before: dict, res: dict, reviewer: str) -> None:
+        """tag_candidate 项的裁决补 tag 实体事件 + 候选收件箱落行（§3.2⑤/⑦）。
+
+        adopt 由 adopt_tag_candidate 统一记（避免重复）；ignore/自动忽略在此沉淀为
+        负决策（该 key 不再重生——handled_keys 双源：review_items + tag_candidates）。
+        merged_variant 是系统合并占位、不是裁决：不落收件箱（key 归属保留条）。
+        """
+        if before.get("category") != "tag_candidate":
+            return
+        act = str((res or {}).get("action") or "")
+        if act == "adopt":
+            return
+        ref = before.get("item_ref") or ""
+        name = ((before.get("payload") or {}).get("candidate") or ref[4:]) \
+            if ref.startswith("tag:") else ref
+        if act == "ignore":
+            ev, status = "reject", "rejected"
+        elif act == "auto-ignore":
+            ev, status = "auto_ignore", "rejected"
+        else:
+            return  # 人工 approved/suspected 等其他动作只记 item 事件
+        docs = [d.get("source_id") for d in ((before.get("payload") or {}).get("docs") or [])
+                if isinstance(d, dict) and d.get("source_id")]
+        log_event(self, reviewer, role_of(reviewer), "tag", name, ev,
+                  before={"status": "pending"}, after={"status": status, "candidate": name},
+                  reason=str((res or {}).get("reason") or ""))
+        candidate_decide(self.db_path, ref[4:] if ref.startswith("tag:") else name,
+                         status, reviewer, act, display=name,
+                         doc_count=len(docs), doc_refs=docs)
 
     def reopen(self, item_id: int, reviewer: str, result: Optional[dict] = None) -> bool:
         """审核项重开（回 pending）：认证撤销（verification 重置为 unverified）专用——
         撤销认证后文档回到待补标状态，队列项必须同步回 pending，否则用户失去重审入口
-        （add_item 的 (category, item_ref) 去重铁律会挡住 seed 重新入队）。"""
+        （add_item 的 (category, item_ref) 去重铁律会挡住 seed 重新入队）。
+
+        A1：重开追加决策事件（旧 result 在 item 上被覆盖，但事件里 before 全量保留）。"""
+        before = self.get_item(item_id)
         conn = self._connect()
         try:
             cur = conn.execute(
@@ -409,9 +497,16 @@ class ReviewStore:
                 (_now(), reviewer, json.dumps(result or {}, ensure_ascii=False), int(item_id)),
             )
             conn.commit()
-            return cur.rowcount > 0
+            ok = cur.rowcount > 0
         finally:
             conn.close()
+        if ok and before is not None:
+            res = result or {}
+            log_event(self, reviewer, role_of(reviewer), "item", str(item_id), "reopen",
+                      before={"status": before["status"], "result": before["result"]},
+                      after={"status": "pending", "result": res},
+                      reason=str(res.get("action") or res.get("note") or ""))
+        return ok
 
     def mark_deleted(self, item_id: int, reviewer: str, kb_path: str | Path,
                      note: str = "") -> bool:
@@ -464,9 +559,16 @@ class ReviewStore:
             conn.commit()
             # 墓碑：删除的 sid 不得被任何构建路径复活（撤回时解除）
             self.tombstone(deleted_sids, reviewer)
-            return cur.rowcount > 0
+            ok = cur.rowcount > 0
         finally:
             conn.close()
+        if ok:
+            # §3.2⑥：mirror 自动回撤走本方法（reviewer=source-sync）——事件在此统一留痕
+            log_event(self, reviewer, role_of(reviewer), "item", str(item_id), "deleted",
+                      before={"status": it["status"]},
+                      after={"status": "deleted", "deleted": deleted_sids, "note": note},
+                      reason=note or "审核台标记删除（数据库记录，原始文件保留）")
+        return ok
 
     def undo_delete(self, item_id: int, kb_path: str | Path) -> bool:
         """撤回删除：用 payload.doc_row / doc_rows 恢复 kb.sqlite3 记录，审核项回到 pending。"""
@@ -497,9 +599,18 @@ class ReviewStore:
             # 解除墓碑：撤回 = 恢复复活资格
             self.untombstone([d["source_id"] for d in doc_rows] if doc_rows
                              else ([doc_row["source_id"]] if doc_row else []))
-            return cur.rowcount > 0
+            ok = cur.rowcount > 0
         finally:
             conn.close()
+        if ok:
+            # 撤销 = 追加逆事件（before/after 与 mark_deleted 互换；append-only 不删历史）
+            log_event(self, "review-ui", "human", "item", str(item_id), "revert",
+                      before={"status": "deleted"},
+                      after={"status": "pending",
+                             "restored": [d["source_id"] for d in doc_rows]
+                             if doc_rows else ([doc_row["source_id"]] if doc_row else [])},
+                      reason="撤回删除（恢复数据库记录 + 解除墓碑 + 重新入队）")
+        return ok
 
     def stats(self) -> dict[str, dict[str, int]]:
         out: dict[str, dict[str, int]] = {}
@@ -769,9 +880,15 @@ def upsert_auto_snapshot_conn(conn: sqlite3.Connection, source_id: str, auto_tag
 def set_doc_tags_conn(conn: sqlite3.Connection, source_id: str,
                       excluded: Optional[list[str]] = None,
                       manual: Optional[list[str]] = None,
-                      reviewer: Optional[str] = None) -> dict:
+                      reviewer: Optional[str] = None,
+                      review_db: Optional[str | Path] = None) -> dict:
     """更新覆盖层（excluded/manual 整体替换；None=保持不变），并**同步最终标签到 docs.tags**
-    （检索侧立即生效；图侧重建时按同一公式再算，两处结果一致）。审核页调用。"""
+    （检索侧立即生效；图侧重建时按同一公式再算，两处结果一致）。审核页调用。
+
+    A1：写覆盖层前记录 before/after 决策事件（逐变更词面一条，action 互为逆事件对：
+    tag_add↔tag_remove、tag_exclude↔tag_restore）；review_db 未传则跳过——事件只在
+    可溯源审核库时记录（ingest 直调等场景不受影响）。
+    """
     from .tagging import merge_final
 
     _ensure_doc_tags(conn)
@@ -780,6 +897,7 @@ def set_doc_tags_conn(conn: sqlite3.Connection, source_id: str,
                        (source_id,)).fetchone()
     cur_ex = json.loads(row[0]) if row and row[0] else []
     cur_ma = json.loads(row[1]) if row and row[1] else []
+    old_ex, old_ma = list(cur_ex), list(cur_ma)
     if excluded is not None:
         cur_ex = [t for t in excluded if t]
     if manual is not None:
@@ -809,6 +927,25 @@ def set_doc_tags_conn(conn: sqlite3.Connection, source_id: str,
     _ensure_docs_tags_col(conn)
     conn.execute("UPDATE docs SET tags=? WHERE source_id=?",
                  (json.dumps(final, ensure_ascii=False), source_id))
+    # §3.2③：覆盖层写入留痕（逐变更词面；review_db 未传跳过）
+    if review_db is not None:
+        _actor, _role = (reviewer or ""), role_of(reviewer or "")
+        for t in cur_ma:
+            if t not in old_ma:
+                log_event(review_db, _actor, _role, "doc", source_id, "tag_add",
+                          before=None, after={"tag": t}, reason="人工添加标签")
+        for t in old_ma:
+            if t not in cur_ma:
+                log_event(review_db, _actor, _role, "doc", source_id, "tag_remove",
+                          before={"tag": t}, after=None, reason="删除人工标签")
+        for t in cur_ex:
+            if t not in old_ex:
+                log_event(review_db, _actor, _role, "doc", source_id, "tag_exclude",
+                          before=None, after={"tag": t}, reason="排除自动标签")
+        for t in old_ex:
+            if t not in cur_ex:
+                log_event(review_db, _actor, _role, "doc", source_id, "tag_restore",
+                          before={"tag": t}, after=None, reason="恢复自动标签")
     return {"source_id": source_id, "excluded": cur_ex, "manual": cur_ma, "final": final}
 
 
@@ -932,18 +1069,23 @@ def get_doc_verification_conn(conn: sqlite3.Connection, source_id: str) -> dict:
 def set_doc_verification_conn(conn: sqlite3.Connection, source_id: str, verification: str,
                               reviewer: Optional[str] = None,
                               canonical: Optional[str] = None,
-                              content_sha: Optional[str] = None) -> None:
+                              content_sha: Optional[str] = None,
+                              review_db: Optional[str | Path] = None) -> None:
     """写覆盖层（整体替换）。verification 必须是合法级别。
 
     `canonical` 只在**首次**覆盖时记录（覆盖前的 canonical 值），供撤销回退；
     已有覆盖行时不覆盖它——否则连续两次认证会把第一次的覆盖值当成 canonical 存下来。
     `content_sha` 每次认证都刷新为**当时**的内容指纹（重新认证 = 对新内容认证）。
+
+    A1：写前记录 before/after 决策事件（verify；review_db 未传则跳过）。
     """
     if verification not in VERIFICATION_LEVELS:
         raise ValueError(f"非法验证级别: {verification}（支持 {VERIFICATION_LEVELS}）")
     _ensure_doc_verification(conn)
-    row = conn.execute("SELECT canonical_verification FROM doc_verification WHERE source_id=?",
-                       (source_id,)).fetchone()
+    row = conn.execute(
+        "SELECT canonical_verification, verification FROM doc_verification WHERE source_id=?",
+        (source_id,)).fetchone()
+    prev_v = row[1] if row is not None else None
     canon = row[0] if row is not None else canonical
     conn.execute(
         "INSERT OR REPLACE INTO doc_verification"
@@ -951,26 +1093,41 @@ def set_doc_verification_conn(conn: sqlite3.Connection, source_id: str, verifica
         "VALUES(?,?,?,?,?,?)",
         (source_id, verification, canon, content_sha or "", reviewer or "", _now()),
     )
+    if review_db is not None:
+        log_event(review_db, reviewer or "", role_of(reviewer or ""), "doc", source_id, "verify",
+                  before={"verification": prev_v}, after={"verification": verification},
+                  reason=f"canonical={canon}" if canon else "人工补标")
 
 
-def clear_doc_verification_conn(conn: sqlite3.Connection, source_id: str) -> Optional[str]:
-    """撤销人工补标，返回**覆盖前的 canonical 值**（无覆盖行 → None，调用方保持原值）。"""
+def clear_doc_verification_conn(conn: sqlite3.Connection, source_id: str,
+                                review_db: Optional[str | Path] = None,
+                                reviewer: Optional[str] = None) -> Optional[str]:
+    """撤销人工补标，返回**覆盖前的 canonical 值**（无覆盖行 → None，调用方保持原值）。
+    A1：补事件（verification_reset，与 verify 互为逆动作对）。"""
     _ensure_doc_verification(conn)
-    row = conn.execute("SELECT canonical_verification FROM doc_verification WHERE source_id=?",
-                       (source_id,)).fetchone()
+    row = conn.execute(
+        "SELECT canonical_verification, verification FROM doc_verification WHERE source_id=?",
+        (source_id,)).fetchone()
     if row is None:
         return None
     conn.execute("DELETE FROM doc_verification WHERE source_id=?", (source_id,))
+    if review_db is not None:
+        log_event(review_db, reviewer or "review-ui", role_of(reviewer or "review-ui"),
+                  "doc", source_id, "verification_reset",
+                  before={"verification": row[1]}, after={"verification": row[0]},
+                  reason="人工认证撤销（生效值回覆盖前 canonical 值）")
     return row[0]
 
 
 def _apply_verification_conn(conn: sqlite3.Connection, source_id: str,
                              verification: Optional[str], reviewer: str,
-                             confidence, *, clear: bool = False) -> dict:
+                             confidence, *, clear: bool = False,
+                             review_db: Optional[str | Path] = None) -> dict:
     """apply_verification 的连接内实现（单连接批量复用）。
 
     认证时把文档**当前**内容指纹（extra.asset.sha256）写进覆盖层 content_sha——
     "内容变更需重新审核"的凭证；撤销（clear）回到覆盖前 canonical 值。
+    A1：覆盖层写入/清除经 review_db 留痕（未传跳过）。
     """
     from .confidence import reliability_score
 
@@ -985,13 +1142,13 @@ def _apply_verification_conn(conn: sqlite3.Connection, source_id: str,
     cur_sha = str(((extra.get("asset") or {}).get("sha256")) or "")
     if clear:
         # 撤销：回到**覆盖前**的 canonical 值（存在覆盖层里；无覆盖行则保持原值）
-        prev = clear_doc_verification_conn(conn, source_id)
+        prev = clear_doc_verification_conn(conn, source_id, review_db=review_db, reviewer=reviewer)
         effective = prev if prev is not None else extra.get("verification", "")
     else:
         # 首次覆盖时把当前（canonical）值记进覆盖层，供撤销回退；内容指纹每次刷新
         set_doc_verification_conn(conn, source_id, verification or "", reviewer,
                                   canonical=extra.get("verification", ""),
-                                  content_sha=cur_sha or None)
+                                  content_sha=cur_sha or None, review_db=review_db)
         effective = verification or ""
     extra["verification"] = effective
     rel = reliability_score(source_type, status, resolved_at, None, confidence,
@@ -1020,7 +1177,8 @@ def apply_verification(cfg: "AppConfig", source_id: str, verification: Optional[
     conn = sqlite3.connect(str(kb))
     try:
         r = _apply_verification_conn(conn, source_id, verification, reviewer,
-                                     cfg.confidence, clear=clear)
+                                     cfg.confidence, clear=clear,
+                                     review_db=default_review_path(cfg))
         conn.commit()
     finally:
         conn.close()
@@ -1051,7 +1209,8 @@ def apply_verification_many(cfg: "AppConfig", source_ids: list[str],
         for sid in source_ids:
             try:
                 _apply_verification_conn(conn, sid, verification, reviewer,
-                                         cfg.confidence, clear=clear)
+                                         cfg.confidence, clear=clear,
+                                         review_db=default_review_path(cfg))
                 verified += 1
             except ValueError as e:
                 failed.append({"source_id": sid, "reason": str(e)})
@@ -1347,10 +1506,12 @@ def doc_tags_view(kb_path: str | Path, source_id: str) -> dict:
 
 
 def update_doc_tags(kb_path: str | Path, source_id: str, action: str, tag: str,
-                    reviewer: str, config_path: Optional[str | Path] = None) -> dict:
+                    reviewer: str, config_path: Optional[str | Path] = None,
+                    review_db: Optional[str | Path] = None) -> dict:
     """审核页标签编辑：exclude（排除自动）/ restore（恢复排除）/ add（人工添加）/ remove（删除人工）。
-    人工添加的标签不在词典时自动同步进词典（config.tags.registry）。"""
-    from .tagging import TagRegistry, save_registry_to_config
+    人工添加的标签不在词典时自动同步进词典（A1：tag_registry DB + config 导出）。
+    review_db（A1）：审核库路径——传入时覆盖层写入与词典同步都落决策事件。"""
+    from .tagging import TagRegistry, normalize_tag, save_registry_to_config, tag_key
 
     tag = (tag or "").strip()
     if not tag:
@@ -1372,17 +1533,30 @@ def update_doc_tags(kb_path: str | Path, source_id: str, action: str, tag: str,
             manual = [t for t in manual if t != tag]
         else:
             raise ValueError(f"未知标签动作: {action}")
-        r = set_doc_tags_conn(conn, source_id, excluded=excluded, manual=manual, reviewer=reviewer)
+        r = set_doc_tags_conn(conn, source_id, excluded=excluded, manual=manual,
+                              reviewer=reviewer, review_db=review_db)
         conn.commit()
     finally:
         conn.close()
-    # 人工添加的新标签同步词典（config.tags.registry；审核页是唯一入口）
+    # 人工添加的新标签同步词典（审核页是唯一入口；A1 走 tag_registry + 导出器）
     if action == "add":
         try:
-            registry = TagRegistry.load_from_config_file(config_path)
-            if not registry.contains(tag):
-                registry.add(tag)
-                save_registry_to_config(_cfg_from_kb(kb_path), registry, config_path=config_path)
+            if review_db is not None:
+                ensure_registry_bootstrapped(review_db, config_path)
+                if registry_entry_by_key(review_db, tag_key(tag)) is None:
+                    nm = normalize_tag(tag)
+                    entry = registry_upsert(review_db, nm, "", created_by=reviewer)
+                    log_event(review_db, reviewer, role_of(reviewer), "tag", entry["name"],
+                              "dict_add", before=None,
+                              after={"name": entry["name"], "tier": entry["tier"]},
+                              reason=f"文档打标自动入典（{source_id}）")
+                    export_tags_config(review_db, config_path)
+            else:
+                # 旧路径（无审核库上下文，兼容直接调用方）：config 直写
+                registry = TagRegistry.load_from_config_file(config_path)
+                if not registry.contains(tag):
+                    registry.add(tag)
+                    save_registry_to_config(_cfg_from_kb(kb_path), registry, config_path=config_path)
         except Exception as e:
             print(f"[review] 词典同步失败（标签已打标，下次 build_graph 后入图）: {e}")
     return r
@@ -1404,11 +1578,16 @@ def tag_dict(cfg: "AppConfig", kb_path: str | Path,
              config_path: Optional[str | Path] = None) -> dict:
     """词典视图：按 tier 分组 + 文档计数 + 统计（审核页标签管理 tab）。
 
-    词典以配置文件为准（load_from_config_file——多次编辑后内存 cfg 可能滞后）。
+    A1：词典唯一事实源 = review.sqlite3 tag_registry（config.json tags.registry 降级为
+    导出产物）；表为空时先从 config 自举（幂等），升级首个请求即有完整视图。
+    每条目附 aliases（A1 新增可选字段：指向该词条的别名词面）。
     """
-    from .tagging import TagRegistry
-
-    registry = TagRegistry.load_from_config_file(config_path)
+    review_db = default_review_path(cfg)
+    ensure_registry_bootstrapped(review_db, config_path)
+    entries = registry_entries(review_db)
+    by_canon: dict[str, list[str]] = {}
+    for a in alias_map(review_db).items():
+        by_canon.setdefault(a[1], []).append(a[0])
     counts: dict[str, int] = {}
     if Path(kb_path).exists():
         conn = sqlite3.connect(f"file:{Path(kb_path).as_posix()}?mode=ro", uri=True)
@@ -1428,50 +1607,106 @@ def tag_dict(cfg: "AppConfig", kb_path: str | Path,
         finally:
             conn.close()
     groups = {"domain": [], "purpose": []}
-    for e in sorted(registry.entries, key=lambda x: (x.tier, x.name)):
-        groups.setdefault(e.tier, []).append({"name": e.name, "docs": counts.get(e.name, 0)})
+    for e in sorted(entries, key=lambda x: (x["tier"], x["name"])):
+        groups.setdefault(e["tier"], []).append({
+            "name": e["name"], "docs": counts.get(e["name"], 0),
+            "aliases": sorted(by_canon.get(e["name"], [])),
+        })
     return {
         "groups": groups,
         "stats": {
             "domain": len(groups["domain"]),
             "purpose": len(groups["purpose"]),
-            "tagged_docs": sum(1 for c in counts.values() if c > 0) if False else len(counts),
+            "tagged_docs": len(counts),
         },
-        "note": "词典为 config.json tags.registry 唯一事实源；新增/改名/改 tier 同步配置，重建图后入图",
+        "note": "词典唯一事实源 = review.sqlite3 tag_registry（A1）；config.json tags.registry "
+                "为导出产物，别名映射见 tag_aliases；重建图后入图",
     }
 
 
 def add_tag_to_registry(cfg: "AppConfig", name: str, tier: Optional[str] = None,
                         config_path: Optional[str | Path] = None) -> dict:
-    """新增词典标签（同步 config.json）。以配置文件为准（内存 cfg 可能滞后）。"""
-    from .tagging import TagRegistry, save_registry_to_config
+    """新增词典标签（A1：写 tag_registry DB + 决策事件 + config 导出；config 为导出产物）。
+    同 key 已有词条保留原形（显式 tier 才覆盖）。"""
+    from .tagging import normalize_tag
 
-    registry = TagRegistry.load_from_config_file(config_path)
-    entry = registry.add(name, tier)
-    save_registry_to_config(cfg, registry, config_path=config_path)
-    return {"name": entry.name, "tier": entry.tier}
+    review_db = default_review_path(cfg)
+    ensure_registry_bootstrapped(review_db, config_path)
+    nm = normalize_tag(name)
+    if not nm:
+        raise ValueError("标签名不能为空")
+    existing = registry_entry_by_key(review_db, nm)
+    if existing is not None:
+        entry = dict(existing)
+        if tier in ("domain", "purpose") and tier != existing["tier"]:
+            registry_set_tier(review_db, existing["name"], tier)
+            entry["tier"] = tier
+    else:
+        entry = registry_upsert(review_db, nm, tier or "", created_by="review-ui")
+    log_event(review_db, "review-ui", "human", "tag", entry["name"], "dict_add",
+              before=None, after={"name": entry["name"], "tier": entry["tier"]},
+              reason="词典新增")
+    export_tags_config(review_db, config_path)
+    return {"name": entry["name"], "tier": entry["tier"]}
 
 
 def rename_tag(cfg: "AppConfig", old: str, new: str, kb_path: str | Path,
-               config_path: Optional[str | Path] = None) -> dict:
-    """词典改名：registry + 全库替换 docs.tags / doc_tags.excluded+manual。返回受影响文档数。"""
-    from .tagging import TagRegistry, save_registry_to_config
+               config_path: Optional[str | Path] = None,
+               migrate_existing: bool = False) -> dict:
+    """词典改名（A1 别名语义）：tag_registry 新名 upsert（保留 tier）+ tag_aliases(old→new)
+    + config 导出 + 决策事件。存量 docs.tags / doc_tags **默认不动**——旧词面向前生效
+    （打标与查询经 tagging.resolve_alias 收敛到新名）。
 
-    registry = TagRegistry.load_from_config_file(config_path)
-    if not registry.rename(old, new):
+    migrate_existing=True 时才做一次性全库替换（docs.tags + doc_tags 三列），替换后执行
+    **一致性检验**并打印结果：(a) 全库不再出现旧词面 (b) tag_aliases 无环 (c) 新名在
+    词典且 tier 一致。检验失败**不回滚**但明确报告（append-only 原则，幂等可重放）。
+    """
+    from .tagging import normalize_tag, tag_key
+
+    review_db = default_review_path(cfg)
+    ensure_registry_bootstrapped(review_db, config_path)
+    old_n, new_n = normalize_tag(old), normalize_tag(new)
+    old_e = registry_entry_by_key(review_db, old_n)
+    if old_e is None:
         raise ValueError(f"词典中不存在标签 {old}")
-    save_registry_to_config(cfg, registry, config_path=config_path)
-    n = 0
-    if Path(kb_path).exists():
+    if tag_key(new_n) == tag_key(old_e["name"]):
+        raise ValueError("新旧名相同（tag_key 层面一致），无需改名")
+    old_name, old_tier = old_e["name"], old_e["tier"]
+    # DB 侧：旧词条移出 → 新名 upsert（保留 tier）→ 显式别名
+    registry_remove(review_db, old_name)
+    up = registry_upsert(review_db, new_n, old_tier, created_by="review-ui")
+    alias_add(review_db, old_name, up["name"], created_by="review-ui")
+    log_event(review_db, "review-ui", "human", "tag", up["name"], "rename",
+              before={"name": old_name, "tier": old_tier},
+              after={"name": up["name"], "tier": old_tier, "alias": old_name},
+              reason="rename→持久别名（旧词面向前生效"
+                     + ("；存量已一次性替换" if migrate_existing else "；存量不动") + "）")
+    export_tags_config(review_db, config_path)
+    # 可选：一次性全库替换（docs.tags + doc_tags.excluded/manual/auto_snapshot）
+    docs_updated = 0
+    checks: Optional[dict] = None
+    if migrate_existing and Path(kb_path).exists():
         conn = sqlite3.connect(str(kb_path))
         try:
-            n += _replace_json_list_tag(conn, "docs", "tags", old, new)
-            n += _replace_json_list_tag(conn, "doc_tags", "excluded", old, new)
-            n += _replace_json_list_tag(conn, "doc_tags", "manual", old, new)
+            docs_updated += _replace_json_list_tag(conn, "docs", "tags", old_name, up["name"])
+            docs_updated += _replace_json_list_tag(conn, "doc_tags", "excluded", old_name, up["name"])
+            docs_updated += _replace_json_list_tag(conn, "doc_tags", "manual", old_name, up["name"])
+            docs_updated += _replace_json_list_tag(conn, "doc_tags", "auto_snapshot",
+                                                   old_name, up["name"])
             conn.commit()
         finally:
             conn.close()
-    return {"renamed": {"old": old, "new": new}, "docs_updated": n}
+        checks = check_rename_consistency(review_db, kb_path, old_name, up["name"], old_tier)
+        print(f"[review] rename 一致性检验: ok={checks['ok']} "
+              f"(a)残留={len(checks['residual'])} (b)环={len(checks['cycles'])} "
+              f"(c)词典={checks['registry_ok']}"
+              + (f" 残留: {checks['residual'][:10]}" if checks["residual"] else "")
+              + (f" 环: {checks['cycles']}" if checks["cycles"] else ""), flush=True)
+    out = {"renamed": {"old": old_name, "new": up["name"]}, "docs_updated": docs_updated,
+           "alias": {"old": old_name, "new": up["name"]}}
+    if checks is not None:
+        out["checks"] = checks
+    return out
 
 
 def _replace_json_list_tag(conn: sqlite3.Connection, table: str, column: str,
@@ -1504,27 +1739,38 @@ def _replace_json_list_tag(conn: sqlite3.Connection, table: str, column: str,
 
 def set_tag_tier(cfg: "AppConfig", name: str, tier: str,
                  config_path: Optional[str | Path] = None) -> dict:
-    """修改标签层级（domain/purpose，全局生效；tier 是标签固有属性）。"""
-    from .tagging import TagRegistry, save_registry_to_config
-
+    """修改标签层级（domain/purpose，全局生效；tier 是标签固有属性）。
+    A1：写 tag_registry DB + 决策事件 + config 导出。"""
     if tier not in ("domain", "purpose"):
         raise ValueError(f"非法 tier: {tier}")
-    registry = TagRegistry.load_from_config_file(config_path)
-    if not registry.set_tier(name, tier):
+    review_db = default_review_path(cfg)
+    ensure_registry_bootstrapped(review_db, config_path)
+    e = registry_entry_by_key(review_db, name)
+    if e is None:
         raise ValueError(f"词典中不存在标签 {name}")
-    save_registry_to_config(cfg, registry, config_path=config_path)
-    return {"name": name, "tier": tier}
+    old = e["tier"]
+    if old != tier:
+        registry_set_tier(review_db, e["name"], tier)
+        log_event(review_db, "review-ui", "human", "tag", e["name"], "dict_tier",
+                  before={"tier": old}, after={"tier": tier}, reason="层级切换（全局生效）")
+        export_tags_config(review_db, config_path)
+    return {"name": e["name"], "tier": tier}
 
 
 def delete_tag(cfg: "AppConfig", name: str,
                config_path: Optional[str | Path] = None) -> dict:
-    """词典删除：仅移出词典（不动已打标文档上的该标签）。"""
-    from .tagging import TagRegistry, save_registry_to_config
-
-    registry = TagRegistry.load_from_config_file(config_path)
-    if not registry.remove(name):
+    """词典删除：仅移出词典（不动已打标文档上的该标签）。
+    A1：写 tag_registry DB + 决策事件 + config 导出。"""
+    review_db = default_review_path(cfg)
+    ensure_registry_bootstrapped(review_db, config_path)
+    e = registry_entry_by_key(review_db, name)
+    if e is None:
         raise ValueError(f"词典中不存在标签 {name}")
-    save_registry_to_config(cfg, registry, config_path=config_path)
+    registry_remove(review_db, e["name"])
+    log_event(review_db, "review-ui", "human", "tag", e["name"], "dict_delete",
+              before={"name": e["name"], "tier": e["tier"]}, after=None,
+              reason="移出词典（已打标文档保留该标签）")
+    export_tags_config(review_db, config_path)
     return {"deleted": name}
 
 
@@ -1540,23 +1786,45 @@ def _excel_file_of(source_id: str) -> str:
     return parts[1] if len(parts) > 1 else source_id
 
 
+# verification_pending 按需生成的入队资格参数（v2 §4.3 降量；用户已确认"可接受"）
+_VERIF_TOP_QUERIED = 50   # (a) 被查询命中过的 unverified 文档 top-N
+_VERIF_COLD_CAP = 20      # (c) 冷门抽样上限（条）
+_VERIF_COLD_MOD = 20      # (c) 5% 确定性抽样 = sha(source_id) 前 8 位 hex % 20 == 0
+
+
+def _cold_sample_hit(source_id: str) -> bool:
+    """确定性冷门抽样命中：sha(source_id) 前 8 位 hex mod 20 == 0（≈5%，同 sid 恒定）。"""
+    import hashlib
+
+    h = hashlib.sha256(source_id.encode("utf-8")).hexdigest()
+    return int(h[:8], 16) % _VERIF_COLD_MOD == 0
+
+
+def _excelfile_ref(file_key: str, sha: str) -> str:
+    """excel 文件级审核项 item_ref（内容变更 = 新 ref，dedupe 挡不住新内容）。"""
+    return f"excelfile:{file_key}:{sha[:8]}" if sha else f"excelfile:{file_key}"
+
+
 def seed_verification_pending(cfg: "AppConfig", store: ReviewStore) -> int:
-    """扫描 kb.sqlite3 中**生效** verification=unverified 的文档，生成补标审核项（幂等）。
+    """verification_pending **按需生成**（v2 §4.3，替代全量入队；幂等）。
 
-    读的是生效值（`docs.extra.verification`，ingest 已把人工补标覆盖层合并进去），
-    所以补标过的文档不会再进队列。LIKE 只作**预筛**（键名不受 json 分隔符影响），
-    真正判定用 JSON 精确比对——否则 json.dumps 的格式一变，这里会静默地什么都捞不到。
+    读的仍是生效值（`docs.extra.verification`，ingest 已把人工补标覆盖层合并进去）。
+    入队资格 =
+      (a) 被查询命中过的 unverified 文档 top-N（N=50，doc_query_stats.hit_count 降序；
+          telemetry 库优先、review 库退化，表缺失/为空跳过该项）；
+      ∪ (b) 本轮新发现的 unverified 文档——相对 review_items 已有 item_ref，只有从未
+          入过队的才新增（运行期稳态 = 新入库文档增量；升级后首轮一次性全量）；
+      ∪ (c) 冷门抽样：当前 ignored（曾入队后被收缩）且未被查询的 unverified 文档中，
+          按 sha(source_id) 确定性抽 5%（上限 20 条）——保证冷门文档最终也会被看到。
+    **存量收缩**：已存在但不再满足资格的 pending 项 → status='ignored'（可筛选查看，
+    (a)/(c) 资格恢复时重新激活），**批量记一条** queue_deprioritized 汇总事件（不逐条记）。
 
-    **表格按文件粒度**：doc_excel 的待补标文档按源文件聚成**一条**审核项
-    （item_ref = `excelfile:<文件名>:<sha8>`）——认证一次应用到文件内全部行，
-    不逐行审；`payload.rows` 带行清单供批量应用与展示。
-
-    **内容变更重审**：认证时的内容指纹记录在覆盖层 content_sha；文档内容变更后
-    旧认证不适用——这里清掉过期覆盖层（docs 回 canonical），文档随即进入下面的
-    待补标集合重新入队。item_ref 带 sha8，内容变了 = 新 ref，dedupe 挡不住新内容。
+    表格按文件粒度聚合语义保持（doc_excel 行 → 一条 excelfile 项，payload.rows 带行清单）；
+    内容变更清过期覆盖层逻辑保持，且每个被清文档补 verification_expired 事件
+    （此前完全无痕——管理员只能从"重新入队"间接察觉）。
 
     **兼容**：旧版逐行格式的 pending excel 项（`excel:文件:sheet:行`）被文件级项取代，
-    自动清理（已处理的保留作历史）。
+    自动清理（已处理的保留作历史）。返回本轮新增项数。
     """
     from .confidence import reliability_score
 
@@ -1572,7 +1840,7 @@ def seed_verification_pending(cfg: "AppConfig", store: ReviewStore) -> int:
         has_stype = "source_type" in docs_cols
         sel_cols = "source_id, title, url, extra" if not has_stype else \
             "source_id, source_type, title, url, extra"
-        # ---- 过期覆盖层：内容指纹与当前文档不符 → 清除 + docs 回 canonical ----
+        # ---- 过期覆盖层：内容指纹与当前文档不符 → 清除 + docs 回 canonical（+事件） ----
         cur_sha: dict[str, str] = {}
         for sid, extra_raw in conn.execute("SELECT source_id, extra FROM docs").fetchall():
             try:
@@ -1580,17 +1848,17 @@ def seed_verification_pending(cfg: "AppConfig", store: ReviewStore) -> int:
             except ValueError:
                 continue
             cur_sha[sid] = str((((ex.get("asset") or {}).get("sha256"))) or "")
-        stale: dict[str, str] = {}
-        for sid, _v, canonical, csha in conn.execute(
+        stale: dict[str, tuple[str, str]] = {}   # sid → (被清的覆盖值, canonical)
+        for sid, v, canonical, csha in conn.execute(
                 "SELECT source_id, verification, canonical_verification, content_sha "
                 "FROM doc_verification").fetchall():
             if csha and cur_sha.get(sid, "") and csha != cur_sha[sid]:
                 conn.execute("DELETE FROM doc_verification WHERE source_id=?", (sid,))
-                stale[sid] = canonical or "unverified"
+                stale[sid] = (v or "", canonical or "unverified")
         if stale:
             reset_cols = ["extra"] + [c for c in ("source_type", "status", "resolved_at")
                                       if c in docs_cols]
-            for sid, canon in stale.items():
+            for sid, (old_v, canon) in stale.items():
                 row = conn.execute(
                     f"SELECT {','.join(reset_cols)} FROM docs WHERE source_id=?",
                     (sid,)).fetchone()
@@ -1612,13 +1880,22 @@ def seed_verification_pending(cfg: "AppConfig", store: ReviewStore) -> int:
                 else:
                     conn.execute("UPDATE docs SET extra=? WHERE source_id=?",
                                  (json.dumps(ex, ensure_ascii=False), sid))
+                # §3.2①：清过期人工认证必须留痕（每个被清文档一条事件）
+                log_event(store, "system", "system", "doc", sid, "verification_expired",
+                          before={"verification": old_v}, after=None,
+                          reason="content_changed")
             conn.commit()
-        # ---- 待补标集合：单文档逐条；表格按文件聚合 ----
+        # ---- 待补标集合（unverified）：单文档逐条；表格按文件聚合 ----
+        singles: dict[str, dict] = {}    # sid → {title, url, sha}
         groups: dict[tuple[str, str], dict] = {}
+        row_group: dict[str, tuple[str, str]] = {}   # excel 行 sid → (file_key, sha)
+        all_sids: set[str] = set()
+        excel_all_files: set[str] = set()
         for row in conn.execute(f"SELECT {sel_cols} FROM docs").fetchall():
             source_id, title, url, extra_raw = (row[0], row[1], row[2], row[3]) if not has_stype \
                 else (row[0], row[2], row[3], row[4])
             stype = row[1] if has_stype else ""
+            all_sids.add(source_id)
             try:
                 ex = json.loads(extra_raw or "{}")
             except ValueError:
@@ -1627,25 +1904,112 @@ def seed_verification_pending(cfg: "AppConfig", store: ReviewStore) -> int:
                 continue
             sha = str((((ex.get("asset") or {}).get("sha256"))) or "")
             if has_stype and stype == "doc_excel":
-                key = (_excel_file_of(source_id), sha)
+                file_key = _excel_file_of(source_id)
+                excel_all_files.add(file_key)
+                key = (file_key, sha)
                 g = groups.setdefault(key, {"title": title or key[0], "url": url or "",
                                             "rows": []})
                 g["rows"].append({"source_id": source_id, "title": title or source_id})
+                row_group[source_id] = key
             else:
-                if store.add_item("verification_pending", source_id,
-                                  {"source_id": source_id, "title": title, "url": url,
-                                   "content_sha": sha}):
-                    added += 1
-        for (file_key, sha), g in sorted(groups.items()):
-            ref = f"excelfile:{file_key}:{sha[:8]}" if sha else f"excelfile:{file_key}"
+                singles[source_id] = {"title": title, "url": url, "sha": sha}
+    finally:
+        conn.close()
+
+    # ---- 入队资格（§4.3 降量）----
+    stats = load_query_stats(cfg, store.db_path)
+    hits = {sid: int(v.get("hit_count") or 0) for sid, v in stats.items()}
+    existing: dict[str, str] = {}    # item_ref → status（现存 verification_pending 项）
+    for it in store.list_items(category="verification_pending", limit=1000000):
+        existing[it["item_ref"]] = it["status"]
+    eligible: dict[str, str] = {}    # key（单文档 sid 或 excelfile ref）→ 来源
+    # (a) 查询命中 top-N（doc_query_stats 缺表/为空 → 跳过该项）
+    unverified_sids = set(singles) | set(row_group)
+    queried = sorted(((sid, hits[sid]) for sid in unverified_sids if hits.get(sid, 0) > 0),
+                     key=lambda x: (-x[1], x[0]))[:_VERIF_TOP_QUERIED]
+    for sid, _h in queried:
+        gk = row_group.get(sid)
+        if gk is not None:
+            eligible[_excelfile_ref(gk[0], gk[1])] = "queried"
+        else:
+            eligible[sid] = "queried"
+    # (b) 本轮新发现：从未入过队（现存项里没有该 ref）才新增
+    for sid in singles:
+        if sid not in existing:
+            eligible[sid] = "new"
+    for (file_key, sha) in groups:
+        ref = _excelfile_ref(file_key, sha)
+        if ref not in existing:
+            eligible[ref] = "new"
+    # (c) 冷门抽样：当前 ignored 且未被查询的 unverified 文档，确定性 5%（上限 20 条）
+    cold_pool = set()
+    for sid in singles:
+        if sid not in eligible and hits.get(sid, 0) == 0 and existing.get(sid) == "ignored" \
+                and _cold_sample_hit(sid):
+            cold_pool.add(sid)
+    for (file_key, sha) in groups:
+        ref = _excelfile_ref(file_key, sha)
+        if ref in eligible or any(hits.get(r["source_id"], 0) > 0
+                                  for r in groups[(file_key, sha)]["rows"]):
+            continue
+        if existing.get(ref) == "ignored" and _cold_sample_hit(ref):
+            cold_pool.add(ref)
+    for key in sorted(cold_pool)[:_VERIF_COLD_CAP]:
+        eligible[key] = "cold"
+
+    # ---- 应用资格：新增 / 重新激活 ----
+    reactivated = 0
+    for sid, info in singles.items():
+        if sid not in eligible:
+            continue
+        st = existing.get(sid)
+        if st == "ignored":
+            if store.set_status_by_ref("verification_pending", sid, "pending"):
+                reactivated += 1
+        elif st is None:
+            if store.add_item("verification_pending", sid,
+                              {"source_id": sid, "title": info["title"], "url": info["url"],
+                               "content_sha": info["sha"]}):
+                added += 1
+    for (file_key, sha), g in sorted(groups.items()):
+        ref = _excelfile_ref(file_key, sha)
+        if ref not in eligible:
+            continue
+        if existing.get(ref) == "ignored":
+            if store.set_status_by_ref("verification_pending", ref, "pending"):
+                reactivated += 1
+        elif ref not in existing:
             payload = {"source_id": g["rows"][0]["source_id"], "title": g["title"],
                        "url": g["url"], "file": file_key, "file_sha": sha,
                        "aggregate": "excel_file", "row_count": len(g["rows"]),
                        "rows": g["rows"][:200]}  # 展示/批量上限，超出走文件身份全量应用
             if store.add_item("verification_pending", ref, payload):
                 added += 1
-    finally:
-        conn.close()
+
+    # ---- 存量收缩：不再满足资格的 pending 项 → ignored（批量汇总事件，不逐条记） ----
+    ignored = 0
+    for ref, st in existing.items():
+        if st != "pending" or ref in eligible:
+            continue
+        if ref.startswith("excel:") and ref.count(":") >= 3:
+            continue  # 旧逐行格式：cleanup_legacy_row_items 负责清理（收缩不抢）
+        # 文档/文件已不在 kb → sweep_stale_verification_pending 负责（避免双写）
+        if ref.startswith("excelfile:"):
+            if ref.split(":")[1] not in excel_all_files:
+                continue
+        elif ref not in all_sids:
+            continue
+        if store.set_status_by_ref("verification_pending", ref, "ignored"):
+            ignored += 1
+    if ignored or reactivated:
+        log_event(store, "system", "system", "queue", "verification_pending",
+                  "queue_deprioritized", before=None,
+                  after={"ignored": ignored, "reactivated": reactivated,
+                         "eligibility": "queried_top|new|cold_sample"},
+                  reason="verification_pending 按需生成：不再满足入队资格的项收缩为 ignored"
+                         "（可筛选查看；冷门抽样/被查询命中会重新激活）")
+        print(f"[review] verification_pending 按需收缩: ignored {ignored} / 重新激活 {reactivated}",
+              flush=True)
     # 旧逐行 pending 项被文件级项取代（已处理的保留作历史）
     removed = store.cleanup_legacy_row_items()
     if removed:
@@ -1697,7 +2061,8 @@ def seed_tag_candidates(cfg: "AppConfig", store: ReviewStore) -> int:
         return 0
     # 清理旧格式（source_id::name）残留：item_ref 含 "::" 且非 "tag:" 前缀
     store.cleanup_old_tag_candidates()
-    registry = TagRegistry.load(cfg)
+    # A1：别名向前生效——rename 走掉的旧词面不再生成候选（resolve_alias 收敛到新名）
+    registry = TagRegistry.load(cfg, alias_map=alias_map(store.db_path))
     conn = sqlite3.connect(f"file:{kb.as_posix()}?mode=ro", uri=True)
     # key -> {display: 首见原形, docs: [(source_id, title)], tier}
     # 聚合键 tag_key（大小写/分隔符/CJK 空格归一）：存量 extras 里 "Atlas A3"/"atlas_a3"、
@@ -1733,6 +2098,8 @@ def seed_tag_candidates(cfg: "AppConfig", store: ReviewStore) -> int:
                     for it in store.list_items(category="tag_candidate")
                     if (it["item_ref"] or "").startswith("tag:")
                     and it["status"] in ("approved", "suspected")}
+    # A1：候选收件箱（tag_candidates）的已裁决 key 同效——负决策沉淀为"该 key 不再重生"
+    handled_keys |= candidates_keys(store.db_path, ("adopted", "rejected", "merged_into"))
     added = 0
     for key, info in sorted(agg.items()):
         if key in handled_keys:
@@ -1864,12 +2231,14 @@ def _sweep_tag_candidates(store: "ReviewStore", agg: dict[str, dict],
 def adopt_tag_candidate(cfg: "AppConfig", store: ReviewStore, item_id: int,
                         reviewer: str, tier: Optional[str] = None,
                         config_path: Optional[str | Path] = None) -> dict:
-    """采纳候选：① 入词典（config.tags.registry，tier 取审核选择或启发式）
-    ② 写入提及该候选的**全部文档** manual（立即生效，无需等下次入库）；③ 审核项标记 approved。
+    """采纳候选（A1）：① tag_registry 入典（DB 唯一事实源，tier 取审核选择或启发式）
+    ② 变体别名（候选原形 ≠ 词典正式名时 alias(原形→正式名)）③ 提及该候选的**全部文档**
+    manual 打标（立即生效，无需等下次入库）④ 候选收件箱落行（adopted）⑤ 决策事件
+    ⑥ config 导出（原子）。审核项标记 approved。
 
     聚合后一条审核项对应多篇提及文档（payload.docs）；兼容旧数据单文档（payload.source_id）。
     """
-    from .tagging import TagRegistry, save_registry_to_config
+    from .tagging import TIER_DOMAIN, TIER_PURPOSE, normalize_tag, tag_key, tier_for
 
     it = store.get_item(item_id)
     if it is None:
@@ -1881,12 +2250,27 @@ def adopt_tag_candidate(cfg: "AppConfig", store: ReviewStore, item_id: int,
     name = payload.get("candidate", "")
     if not name:
         raise ValueError("审核项缺少 candidate")
-    registry = TagRegistry.load_from_config_file(config_path)
+    review_db = default_review_path(cfg)
+    ensure_registry_bootstrapped(review_db, config_path)
     # add() 同 key 收敛：候选是词典词条的排版变体（"atlas_a3" vs 词典 "Atlas A3"）时
-    # 返回已有词条——manual 写词典正式名（标签体系统一），不产生第二个词条。
-    entry = registry.add(name, tier)  # tier=None → 启发式；已有词条 tier 仅显式覆盖
-    tag_name = entry.name
-    save_registry_to_config(cfg, registry, config_path=config_path)
+    # 落到已有词条——manual 写词典正式名（标签体系统一），不产生第二个词条。
+    display = normalize_tag(name)
+    existing_entry = registry_entry_by_key(review_db, display)
+    if existing_entry is not None:
+        tag_name, entry_tier = existing_entry["name"], existing_entry["tier"]
+        if tier in (TIER_DOMAIN, TIER_PURPOSE) and tier != entry_tier:
+            registry_set_tier(review_db, tag_name, tier)
+            entry_tier = tier
+    else:
+        entry_tier = tier if tier in (TIER_DOMAIN, TIER_PURPOSE) else tier_for(display)
+        tag_name = registry_upsert(review_db, display, entry_tier, created_by=reviewer)["name"]
+    alias_written = display != tag_name and alias_add(review_db, display, tag_name,
+                                                      created_by=reviewer)
+    log_event(review_db, reviewer, role_of(reviewer), "tag", tag_name, "adopt",
+              before=None,
+              after={"name": tag_name, "tier": entry_tier, "candidate": display,
+                     "alias": display if alias_written else None},
+              reason=f"候选采纳（{name}）")
     # 提及该候选的全部文档（聚合）；旧单文档审核项回退到 source_id
     docs = [d["source_id"] for d in (payload.get("docs") or []) if d.get("source_id")]
     if not docs and source_id:
@@ -1913,16 +2297,19 @@ def adopt_tag_candidate(cfg: "AppConfig", store: ReviewStore, item_id: int,
             manual = list(ov["manual"])
             if tag_name not in manual:
                 manual.append(tag_name)
-            set_doc_tags_conn(conn, sid, manual=manual, reviewer=reviewer)
+            set_doc_tags_conn(conn, sid, manual=manual, reviewer=reviewer, review_db=review_db)
         conn.commit()
     finally:
         conn.close()
+    candidate_decide(review_db, tag_key(display), "adopted", reviewer, "adopt",
+                     display=display, doc_count=len(docs), doc_refs=docs)
+    export_tags_config(review_db, config_path)
     store.review(item_id, "approved", reviewer,
-                 result={"action": "adopt", "tag": tag_name, "tier": entry.tier,
-                         **({"variant_of": tag_name} if tag_name != name else {}),
+                 result={"action": "adopt", "tag": tag_name, "tier": entry_tier,
+                         **({"variant_of": tag_name} if tag_name != display else {}),
                          "docs_count": len(existing),
                          **({"docs_missing": missing} if missing else {})})
-    return {"ok": True, "tag": tag_name, "tier": entry.tier, "source_id": source_id,
+    return {"ok": True, "tag": tag_name, "tier": entry_tier, "source_id": source_id,
             "docs_count": len(existing), "docs_missing": len(missing)}
 
 
@@ -2119,6 +2506,8 @@ def upsert_ocr_review(cfg: "AppConfig", sha256: str, final_text: str, decision: 
     """
     if decision not in ("vl", "pp", "edited"):
         raise ValueError(f"未知审评决策: {decision}（支持 vl | pp | edited）")
+    review_db = default_review_path(cfg)
+    before = get_ocr_review(cfg, sha256)   # 事件 before：覆盖前的锁定记录（首锁为 None）
     conn = _ocr_reviews_conn(cfg)
     try:
         conn.execute(
@@ -2132,6 +2521,12 @@ def upsert_ocr_review(cfg: "AppConfig", sha256: str, final_text: str, decision: 
         conn.commit()
     finally:
         conn.close()
+    # §3.2②：人工审评锁定留痕
+    log_event(review_db, reviewer, role_of(reviewer), "ocr", sha256, "ocr_lock",
+              before=before,
+              after={"status": "approved", "decision": decision, "final_text": final_text,
+                     "reviewer": reviewer},
+              reason="人工审评锁定（重建不重跑该图；删除记录恢复）")
 
 
 def get_ocr_review(cfg: "AppConfig", sha256: str) -> Optional[dict]:
@@ -2150,14 +2545,22 @@ def get_ocr_review(cfg: "AppConfig", sha256: str) -> Optional[dict]:
 
 
 def delete_ocr_review(cfg: "AppConfig", sha256: str) -> bool:
-    """删除审评记录（**只删数据，不动图片/ocr.json 文件**）——该图恢复引擎重跑与归档。"""
+    """删除审评记录（**只删数据，不动图片/ocr.json 文件**）——该图恢复引擎重跑与归档。
+    A1：补事件（ocr_unlock，与 ocr_lock 互为逆动作对）。"""
+    review_db = default_review_path(cfg)
+    before = get_ocr_review(cfg, sha256)
     conn = _ocr_reviews_conn(cfg)
     try:
         cur = conn.execute("DELETE FROM ocr_reviews WHERE sha256=?", (sha256,))
         conn.commit()
-        return cur.rowcount > 0
+        deleted = cur.rowcount > 0
     finally:
         conn.close()
+    if deleted:
+        log_event(review_db, "review-ui", "human", "ocr", sha256, "ocr_unlock",
+                  before=before, after=None,
+                  reason="删除审评记录（只删数据不动文件，恢复引擎重跑与重审）")
+    return deleted
 
 
 def list_ocr_reviews(cfg: "AppConfig") -> list[dict]:
@@ -2222,16 +2625,25 @@ def set_ocr_json_review(cfg: "AppConfig", sha256: str, review: Optional[dict]) -
     """ocr.json 写/清 review 字段（锁定标记随缓存文件走，引擎无关）；返回是否写入。
 
     review=None 清除（删除审评项时）——**只改字段，不动文件存在性与其余内容**。
+    A1：文件侧写入同样留痕（ocr_flag / ocr_unflag，与 ocr_reviews 行事件成对）。
     """
     p = ocr_json_path_for_sha(cfg, sha256)
     if p is None:
         return False
     d = json.loads(p.read_text(encoding="utf-8"))
+    old = d.get("review")
     if review is None:
         d.pop("review", None)
     else:
         d["review"] = review
     p.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    review_db = default_review_path(cfg)
+    actor = str((review or {}).get("reviewer") or "review-ui")
+    log_event(review_db, actor, role_of(actor), "ocr", sha256,
+              "ocr_flag" if review is not None else "ocr_unflag",
+              before={"review": old} if old is not None else None,
+              after={"review": review} if review is not None else None,
+              reason="ocr.json review 字段写入/清除（锁定标记随缓存文件走）")
     return True
 
 
@@ -2268,6 +2680,31 @@ def list_auto_consistent(cfg: "AppConfig") -> list[dict]:
     return out
 
 
+def seed_ocr_auto_flip_events(cfg: "AppConfig", store: ReviewStore) -> int:
+    """§6 OCR 自动翻案补记决策事件（幂等）：扫描「复核一致」档（cross_confirmed），
+    尚未记过 auto_flip 事件的 sha 批量补记（role=system）——翻案此前只在 ocr.json
+    字段里可见，无决策日志、无撤销入口（A3 打通撤销）。
+
+    返回本轮补记事件数。
+    """
+    items = list_auto_consistent(cfg)
+    if not items:
+        return 0
+    done = {e["entity_id"] for e in list_events(store, entity_type="ocr",
+                                                action="auto_flip", limit=1000000)}
+    n = 0
+    for it in items:
+        sha = str(it.get("sha256", "") or "")
+        if not sha or sha in done:
+            continue
+        log_event(store, "system", "system", "ocr", sha, "auto_flip",
+                  before={"confidence": it.get("confidence")},
+                  after={"confidence_source": "cross_confirmed", "agree": it.get("agree")},
+                  reason="PP 复核一致 ≥ cross_threshold，低置信翻案自动采纳（不进待办）")
+        n += 1
+    return n
+
+
 def sweep_stale_verification_pending(store: "ReviewStore", kb_path: str | Path) -> int:
     """verification_pending 兜底 sweep（2026-10 用户实测缺口）：引用文档已从 kb 删除的
     pending 补标项自动忽略——此前 _sweep_tag_candidates 只覆盖 tag_candidate。
@@ -2291,35 +2728,47 @@ def sweep_stale_verification_pending(store: "ReviewStore", kb_path: str | Path) 
     return ignored
 
 
-def normalize_tag_variants(cfg: "AppConfig", config_path: Optional[str | Path] = None) -> dict:
+def normalize_tag_variants(cfg: "AppConfig", config_path: Optional[str | Path] = None,
+                           store: Optional["ReviewStore"] = None) -> dict:
     """已认证 tag 的同义变体归一（幂等，2026-10）：存量词典里同一 tag_key 的多个词条
     （"CANN版本说明" 与 "CANN 版本说明" 都被人工认证入典）收敛为首条原形，并对全库做
     标签替换（docs.tags / doc_tags.manual+excluded）——**已认证的 tag 同样适用 tag_key
     规则**，不需要删掉重加。变体组为空时零开销（每次 seed 前跑）。
 
+    A1：传 store 时词条读 tag_registry（DB 唯一事实源，先自举）、删除变体词条落 DB、
+    每对变体记决策事件（role=system，此前无记录）、config 经导出器原子同步；不传 store
+    走旧路径（config 直写、无事件——兼容直接调用方与旧测试）。
+
     返回 {"merged_variants": 收敛对数, "docs_updated": 全库替换受影响文档数}。
     """
     import json as _json
 
-    from .config import PROJECT_ROOT
     from .tagging import tag_key
 
-    p = Path(config_path) if config_path else PROJECT_ROOT / "config.json"
-    if not p.exists():
-        return {"merged_variants": 0, "docs_updated": 0}
-    try:
-        data = _json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, _json.JSONDecodeError):
-        return {"merged_variants": 0, "docs_updated": 0}
-    raw_entries = (data.get("tags") or {}).get("registry") or []
-    names: list[str] = []
-    for item in raw_entries:
-        name = (item.get("name") if isinstance(item, dict) else str(item)) or ""
-        if name.strip():
-            names.append(name.strip())
+    if store is not None:
+        ensure_registry_bootstrapped(store.db_path, config_path)
+        names = [e["name"] for e in registry_entries(store.db_path)]
+        data = None
+        p = None
+    else:
+        from .config import PROJECT_ROOT
+
+        p = Path(config_path) if config_path else PROJECT_ROOT / "config.json"
+        if not p.exists():
+            return {"merged_variants": 0, "docs_updated": 0}
+        try:
+            data = _json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, _json.JSONDecodeError):
+            return {"merged_variants": 0, "docs_updated": 0}
+        raw_entries = (data.get("tags") or {}).get("registry") or []
+        names = []
+        for item in raw_entries:
+            name = (item.get("name") if isinstance(item, dict) else str(item)) or ""
+            if name.strip():
+                names.append(name.strip())
     # 按 tag_key 分组找变体对（组内首条 = canonical）：**干净名优先**（2026-10 业务实测
     # "复位芯片。"/"复位芯片" 两个 tag）——首尾句读由 normalize_tag 剥离后同 key，canonical
-    # 选无句读的形式（词典/文档标签替换后不带标点尾巴）；同净度保持 config 出现顺序。
+    # 选无句读的形式（词典/文档标签替换后不带标点尾巴）；同净度保持出现顺序。
     from .tagging import _EDGE_SENT_PUNCT_RE
 
     def _dirty(n: str) -> int:
@@ -2333,15 +2782,24 @@ def normalize_tag_variants(cfg: "AppConfig", config_path: Optional[str | Path] =
     variants = [(g[1], g[0]) for g in groups.values() if len(g) > 1]
     if not variants:
         return {"merged_variants": 0, "docs_updated": 0}
-    variant_names = {old for old, _ in variants}
-    # 词典层：直接从 config 删变体词条（TagRegistry 加载/contains/add 均按 key 收敛，
-    # 词典不留变体；load_from_config_file 已收敛所以这里不能用 rename——找不到旧词条）
-    def _keep(item) -> bool:
-        name = (item.get("name") if isinstance(item, dict) else str(item)) or ""
-        return name.strip() not in variant_names
+    if store is not None:
+        # A1 路径：变体词条从 tag_registry 移除 + 事件 + 导出器同步 config
+        for old, new in variants:
+            registry_remove(store.db_path, old)
+            log_event(store, "system", "system", "tag", new, "normalize_variant",
+                      before={"variant": old}, after={"canonical": new},
+                      reason="tag_key 同义变体收敛（干净名优先）")
+        export_tags_config(store.db_path, config_path)
+    else:
+        variant_names = {old for old, _ in variants}
+        # 词典层：直接从 config 删变体词条（TagRegistry 加载/contains/add 均按 key 收敛，
+        # 词典不留变体；load_from_config_file 已收敛所以这里不能用 rename——找不到旧词条）
+        def _keep(item) -> bool:
+            name = (item.get("name") if isinstance(item, dict) else str(item)) or ""
+            return name.strip() not in variant_names
 
-    data["tags"]["registry"] = [e for e in raw_entries if _keep(e)]
-    p.write_text(_json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        data["tags"]["registry"] = [e for e in data["tags"]["registry"] if _keep(e)]
+        p.write_text(_json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     merged_docs = 0
     kb_path = cfg.resolve(cfg.storage.sqlite_path)
     for old, new in variants:
@@ -2360,8 +2818,13 @@ def normalize_tag_variants(cfg: "AppConfig", config_path: Optional[str | Path] =
 
 def seed_all(cfg: "AppConfig", store: ReviewStore) -> dict[str, int]:
     """运行全部 seed（幂等），返回各 seed 新增数。"""
+    # A1 存量迁移（幂等）：标签域统一存储 + 已裁决候选入收件箱 + manual.json 导入归档
+    mig = migrate_tag_domain(cfg, store)
+    if any(mig.values()):
+        print(f"[seed] 标签域存量迁移: config 词条 {mig['registry']} · 已裁决候选 "
+              f"{mig['candidates']} · manual.json 导入 {mig['manual']}", flush=True)
     # 已认证 tag 的变体归一先于一切 seed：词典先收敛，候选的"词典已收录"判定才准确
-    norm = normalize_tag_variants(cfg)
+    norm = normalize_tag_variants(cfg, store=store)
     if norm.get("merged_variants"):
         print(f"[seed] 词典变体归一: {norm['merged_variants']} 组同 key 词条收敛，"
               f"全库替换影响 {norm['docs_updated']} 行", flush=True)
@@ -2370,6 +2833,8 @@ def seed_all(cfg: "AppConfig", store: ReviewStore) -> dict[str, int]:
         "case_title_flag": seed_case_title_flags(cfg, store),
         "low_confidence_ocr": seed_low_confidence_ocr(cfg, store),
         "tag_candidate": seed_tag_candidates(cfg, store),
+        # §6：OCR 复核一致自动翻案补记决策事件（幂等，按 sha 查重）
+        "ocr_auto_flip_events": seed_ocr_auto_flip_events(cfg, store),
     }
     # 引用文档已删除的 pending 补标项自动忽略（verification_pending 侧的队列自愈）
     swept = sweep_stale_verification_pending(store, cfg.resolve(cfg.storage.sqlite_path))

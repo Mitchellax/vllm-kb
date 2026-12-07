@@ -124,6 +124,32 @@ def tag_key(name: str) -> str:
     return re.sub(r"-{2,}", "-", name).strip("-")
 
 
+def resolve_alias(tag: str, alias_map: Optional[dict[str, str]]) -> str:
+    """别名解析（A1 向前生效）：alias→canonical 链式收敛，返回最终词面。
+
+    alias_map 形如 {别名词面: canonical 词面}（review.sqlite3 tag_aliases 扁平表）。
+    rename 不再全库替换丢旧词，旧词面靠本函数在打标/查询侧**向前**收敛到新名。
+    匹配先按词面精确、再按 tag_key（大小写/分隔符变体同样收敛）；链式跟随（A→B→C），
+    环与超深（>16 跳）停止返回当前值；未命中/空表原样返回。
+    """
+    if not alias_map or not tag:
+        return tag
+    by_key: dict[str, str] = {}
+    for a, c in alias_map.items():
+        k = tag_key(a)
+        if k:
+            by_key.setdefault(k, c)
+    cur = tag
+    seen = {cur}
+    for _ in range(16):
+        nxt = alias_map.get(cur) or by_key.get(tag_key(cur))
+        if not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        cur = nxt
+    return cur
+
+
 def tier_for(name: str) -> str:
     """启发式 tier 判定：含 purpose 信号词 → purpose，否则 domain。"""
     if _PURPOSE_SIGNAL_RE.search(name or ""):
@@ -175,9 +201,13 @@ class TagRegistry:
     """
 
     def __init__(self, entries: Optional[list[TagEntry]] = None,
-                 devices: Optional[DeviceGlossary] = None):
+                 devices: Optional[DeviceGlossary] = None,
+                 alias_map: Optional[dict[str, str]] = None):
         self.entries: list[TagEntry] = list(entries or [])
         self.devices: DeviceGlossary = devices or DeviceGlossary()
+        # 显式别名（A1）：{别名词面: canonical 词面}——contains/match/add 前经 resolve_alias
+        # 归一，rename 后旧词面向前生效。默认空 = 行为与旧版完全一致（向后兼容）。
+        self.alias_map: dict[str, str] = dict(alias_map or {})
 
     # ---------- 构造 ----------
 
@@ -217,33 +247,45 @@ class TagRegistry:
         return reg
 
     @classmethod
-    def load(cls, cfg: Optional["AppConfig"] = None) -> "TagRegistry":
+    def load(cls, cfg: Optional["AppConfig"] = None,
+             alias_map: Optional[dict[str, str]] = None) -> "TagRegistry":
         """从 config.tags.registry 加载（无 tags 配置段时为空词典）。
 
         兼容两种条目形态：{"name": "...", "tier": "..."} 与裸字符串（tier 走启发式）。
         config.tags.devices（设备词表）同步加载：name 入词典 + 别名匹配可用。
+        alias_map（A1）：传入时 contains/match/add 前经 resolve_alias 归一（默认 None 不变）。
         """
         raw: list = []
         devices_raw: Optional[list] = None
         if cfg is not None:
             raw = list(getattr(cfg.tags, "registry", []) or [])
             devices_raw = list(getattr(cfg.tags, "devices", []) or [])
-        return cls._from_raw(raw, devices_raw)
+        reg = cls._from_raw(raw, devices_raw)
+        reg.alias_map = dict(alias_map or {})
+        return reg
 
     @classmethod
-    def load_from_config_file(cls, config_path: Optional[str | Path] = None) -> "TagRegistry":
-        """直接从 config.json 文件读取词典（审核页多次编辑后内存 cfg 可能滞后，以文件为准）。"""
+    def load_from_config_file(cls, config_path: Optional[str | Path] = None,
+                              alias_map: Optional[dict[str, str]] = None) -> "TagRegistry":
+        """直接从 config.json 文件读取词典（审核页多次编辑后内存 cfg 可能滞后，以文件为准）。
+        alias_map（A1）语义同 load()。"""
         from .config import PROJECT_ROOT
 
         p = Path(config_path) if config_path else PROJECT_ROOT / "config.json"
         if not p.exists():
-            return cls()
+            reg = cls()
+            reg.alias_map = dict(alias_map or {})
+            return reg
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return cls()
+            reg = cls()
+            reg.alias_map = dict(alias_map or {})
+            return reg
         tags = data.get("tags") or {}
-        return cls._from_raw(tags.get("registry", []) or [], tags.get("devices", []) or [])
+        reg = cls._from_raw(tags.get("registry", []) or [], tags.get("devices", []) or [])
+        reg.alias_map = dict(alias_map or {})
+        return reg
 
     # ---------- 查询 ----------
 
@@ -258,9 +300,11 @@ class TagRegistry:
         return out
 
     def contains(self, name: str) -> bool:
+        name = resolve_alias(name, self.alias_map) if self.alias_map else name
         return tag_key(name) in self.by_key()
 
     def tier(self, name: str) -> str:
+        name = resolve_alias(name, self.alias_map) if self.alias_map else name
         return self.by_key().get(tag_key(name), TagEntry(name="", tier=TIER_DOMAIN)).tier
 
     def match(self, text: str) -> list[TagEntry]:
@@ -270,6 +314,8 @@ class TagRegistry:
         "hccn_tool 使用" 能命中词典 "hccn-tool"（排版变体不应漏命中）。
         设备词表命中在词典之后：**别名命中归一为 canonical 设备标签**（文本含
         "800I A2" → A2 标签；含 910B → 910B 标签，但**不反推机型**——见 DeviceGlossary）。
+        A1：显式别名（alias_map）命中同样归一为 canonical 词条——rename 后旧词面在
+        文本中仍命中新标签（向前生效，无需全库替换历史数据）。
         """
         lowered = (text or "").lower().replace("_", "-")
         hits: list[TagEntry] = []
@@ -278,6 +324,16 @@ class TagRegistry:
             if e.name and e.name.lower().replace("_", "-") in lowered and e.name not in seen:
                 hits.append(e)
                 seen.add(e.name)
+        if self.alias_map:
+            by_key = self.by_key()
+            for a, canonical in self.alias_map.items():
+                al = a.lower().replace("_", "-")
+                if not al or al not in lowered:
+                    continue
+                ce = by_key.get(tag_key(canonical))
+                if ce is not None and ce.name not in seen:
+                    hits.append(ce)
+                    seen.add(ce.name)
         for de in self.devices.match(text):
             if de.name not in seen:
                 hits.append(TagEntry(name=de.name, tier=de.tier))
@@ -288,10 +344,16 @@ class TagRegistry:
 
     def add(self, name: str, tier: Optional[str] = None) -> TagEntry:
         """新增或更新词典条目。**同 key 已有词条（"Atlas A3" vs "atlas_a3"）→ 保留已有
-        原形词条**（变体不产生第二个词条；显式传 tier 时仅更新 tier）。返回条目。"""
+        原形词条**（变体不产生第二个词条；显式传 tier 时仅更新 tier）。返回条目。
+        A1：入参先经 resolve_alias 归一（alias_map 存在时）——旧词面 add 直接落到
+        canonical 词条，不产生别名词条目。"""
         name = normalize_tag(name)
         if not name:
             raise ValueError("标签名不能为空")
+        if self.alias_map:
+            resolved = resolve_alias(name, self.alias_map)
+            if resolved != name:
+                name = resolved
         key = tag_key(name)
         existing = self.by_key().get(key)
         if existing is not None:

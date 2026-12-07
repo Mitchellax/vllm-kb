@@ -209,6 +209,38 @@ class ReviewUiApiTest(unittest.TestCase):
         self.assertEqual(len(full), 251)                 # 不再被 200 截断
         self.assertTrue(any(i["category"] == "verification_pending" for i in full))
 
+    def test_queue_impact_and_order(self):
+        """A1：/api/queue 每项透出 impact（被查询命中次数，无数据 → null）；
+        新增可选 query 参数 order=impact 按影响排序——默认排序不变（status,id DESC）。"""
+        from vllm_kb.config import AppConfig
+        from vllm_kb.review import ReviewStore, default_review_path
+
+        cfg = AppConfig.load(str(self.cfg_path), require_keys=False)
+        store = ReviewStore(default_review_path(cfg))
+        try:
+            store.add_item("verification_pending", "md:doc1", {"title": "热文档"})
+            store.add_item("verification_pending", "md:cold", {"title": "冷文档"})
+            # doc_query_stats 建在审核库（telemetry 缺表时的退化读位）
+            conn = sqlite3.connect(default_review_path(cfg))
+            conn.execute("CREATE TABLE IF NOT EXISTS doc_query_stats (doc_id TEXT PRIMARY KEY,"
+                         " hit_count INTEGER, miss_count INTEGER, last_hit TEXT)")
+            conn.execute("INSERT OR REPLACE INTO doc_query_stats VALUES('md:doc1',7,0,'')")
+            conn.commit()
+            conn.close()
+        finally:
+            store.close()
+        q = self.client.get("/api/queue?limit=5000").json()
+        by_ref = {i["item_ref"]: i for i in q}
+        self.assertEqual(by_ref["md:doc1"]["impact"], 7)
+        self.assertIsNone(by_ref["md:cold"]["impact"])
+        # order=impact：有命中在前
+        q2 = self.client.get("/api/queue?limit=5000&order=impact").json()
+        refs = [i["item_ref"] for i in q2]
+        self.assertLess(refs.index("md:doc1"), refs.index("md:cold"))
+        # 默认排序不变（status 相同按 id DESC：后添加的 cold 在前）
+        q3 = self.client.get("/api/queue?limit=5000").json()
+        self.assertEqual([i["item_ref"] for i in q3][:2], ["md:cold", "md:doc1"])
+
     def test_stats_queue_item_review_flow(self):
         # stats 初始为空
         self.assertEqual(self.client.get("/api/stats").json(), {})

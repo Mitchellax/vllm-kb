@@ -612,7 +612,8 @@ def create_app(config_path: Optional[str] = None, auto_seed: bool = True):
             raise HTTPException(400, "source_id/reviewer 必填")
         try:
             r = update_doc_tags(cfg.resolve(cfg.storage.sqlite_path), source_id,
-                                action, tag, reviewer, config_path=_config_path)
+                                action, tag, reviewer, config_path=_config_path,
+                                review_db=default_review_path(cfg))
         except ValueError as e:
             raise HTTPException(400, str(e))
         return {"ok": True, **r}
@@ -845,7 +846,8 @@ def create_app(config_path: Optional[str] = None, auto_seed: bool = True):
             if sid not in existing:
                 continue
             try:
-                update_doc_tags(kb, sid, action, tag, reviewer, config_path=_config_path)
+                update_doc_tags(kb, sid, action, tag, reviewer, config_path=_config_path,
+                                review_db=default_review_path(cfg))
                 updated += 1
             except ValueError as e:
                 failed.append({"source_id": sid, "error": str(e)})
@@ -911,11 +913,34 @@ def create_app(config_path: Optional[str] = None, auto_seed: bool = True):
 
     @app.get("/api/queue")
     def queue(category: Optional[str] = None, status: Optional[str] = None,
-              limit: int = 50, offset: int = 0):
+              limit: int = 50, offset: int = 0, order: Optional[str] = None):
         # 上限 5000（原 200）：页签制前端一次拉全量按页签过滤+计徽标——业务环境
         # tag_candidate 2000+ 时，200 截断会把补标项挤出响应（无参默认 50 更甚），
         # 补标页签假性全空。只读端点，放宽无副作用。
-        return store.list_items(category=category, status=status, limit=min(limit, 5000), offset=offset)
+        items = store.list_items(category=category, status=status,
+                                 limit=min(limit, 5000), offset=offset)
+        # A1：每项透出 impact（被查询命中次数，无数据 → null）；新增可选 query 参数
+        # order=impact 按影响排序——**默认排序不变**（status,id DESC；前端解耦，A2
+        # 再做冻结键的分页会话）。表格文件项取各行命中的最大值。
+        try:
+            from vllm_kb.review import load_query_stats
+
+            hits = {sid: int(v.get("hit_count") or 0)
+                    for sid, v in load_query_stats(cfg, default_review_path(cfg)).items()}
+        except Exception:
+            hits = {}
+        for it in items:
+            ref = it.get("item_ref") or ""
+            hit = hits.get(ref)
+            if hit is None and it.get("category") == "verification_pending":
+                rows = [r.get("source_id") for r in ((it.get("payload") or {}).get("rows") or [])
+                        if isinstance(r, dict)]
+                vals = [hits[s] for s in rows if s in hits]
+                hit = max(vals) if vals else None
+            it["impact"] = hit
+        if order == "impact":
+            items.sort(key=lambda i: (i["impact"] is None, -(i["impact"] or 0)))
+        return items
 
     @app.get("/api/item/{item_id}")
     def item(item_id: int):

@@ -425,13 +425,25 @@ class TagManagementTest(unittest.TestCase):
         add_tag_to_registry(self.cfg, "网络", "domain", config_path=self.cfg_path)
         data = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         self.assertIn({"name": "网络", "tier": "domain"}, data["tags"]["registry"])
-        # rename：先入词典再改名（registry + docs.tags 全库替换）
+        # rename（A1）：DB 新名 upsert（保留 tier）+ 持久别名 + config 导出；
+        # migrate_existing=True 才做一次性全库替换（默认别名向前生效、存量不动）
         add_tag_to_registry(self.cfg, "故障排查", "purpose", config_path=self.cfg_path)
-        rename_tag(self.cfg, "故障排查", "故障定位", self.kb, config_path=self.cfg_path)
+        r = rename_tag(self.cfg, "故障排查", "故障定位", self.kb,
+                       config_path=self.cfg_path, migrate_existing=True)
+        self.assertTrue(r["checks"]["ok"])
         data = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         names = [x["name"] for x in data["tags"]["registry"]]
         self.assertIn("故障定位", names)
         self.assertNotIn("故障排查", names)
+        # 别名落库：tag_aliases(old→new)，旧词面向前生效
+        from vllm_kb.review_tags import alias_map
+
+        conn = sqlite3.connect(self.cfg.resolve("data/review.sqlite3"))
+        try:
+            amap = dict(conn.execute("SELECT alias, canonical FROM tag_aliases").fetchall())
+        finally:
+            conn.close()
+        self.assertEqual(amap.get("故障排查"), "故障定位")
         conn = sqlite3.connect(self.kb)
         try:
             row = conn.execute("SELECT tags FROM docs WHERE source_id='pdf:guide'").fetchone()

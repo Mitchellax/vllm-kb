@@ -16,6 +16,7 @@ from vllm_kb.tagging import (
     headings_from_pdf,
     merge_final,
     normalize_tag,
+    resolve_alias,
     save_registry_to_config,
     tag_key,
     tier_for,
@@ -243,6 +244,45 @@ class TestTagKeyVariants(unittest.TestCase):
         _, c_phrase = extract_tags("doc", ["HCCL 超时排查"])
         self.assertEqual([c.name for c in c_alone], [])
         self.assertTrue(any("超时排查" in c.name for c in c_phrase))
+
+
+class TestResolveAlias(unittest.TestCase):
+    """A1 别名解析（rename→持久别名的向前生效入口）：链式收敛 + 环保护 + 默认不变。"""
+
+    ALIAS = {"旧词": "新词", "老词": "新词", "新词": "更新词"}
+
+    def test_chain_resolution(self):
+        self.assertEqual(resolve_alias("旧词", self.ALIAS), "更新词")   # 旧词→新词→更新词
+        self.assertEqual(resolve_alias("新词", self.ALIAS), "更新词")
+        self.assertEqual(resolve_alias("未收录", self.ALIAS), "未收录")  # 未命中原样返回
+        self.assertEqual(resolve_alias("旧词", None), "旧词")
+        self.assertEqual(resolve_alias("旧词", {}), "旧词")
+        self.assertEqual(resolve_alias("", self.ALIAS), "")
+
+    def test_cycle_guard(self):
+        cyclic = {"A": "B", "B": "A"}
+        self.assertEqual(resolve_alias("A", cyclic), "B")    # 环停止，返回当前值不炸
+
+    def test_key_level_variant_hit(self):
+        """tag_key 层命中：大小写/分隔符变体同样收敛到 canonical。"""
+        amap = {"Atlas A3": "Atlas 800"}
+        self.assertEqual(resolve_alias("atlas_a3", amap), "Atlas 800")
+        self.assertEqual(resolve_alias("ATLAS-A3", amap), "Atlas 800")
+
+    def test_registry_with_alias_map_forward_effect(self):
+        """TagRegistry 传 alias_map：contains/tier/match/add 把旧词面收敛到 canonical 词条。"""
+        reg = TagRegistry(entries=[TagEntry("新词", TIER_DOMAIN)],
+                          alias_map={"旧词": "新词"})
+        self.assertTrue(reg.contains("旧词"))
+        self.assertEqual(reg.tier("旧词"), TIER_DOMAIN)      # canonical 词条的 tier
+        self.assertEqual([h.name for h in reg.match("含旧词的标题")], ["新词"])
+        e = reg.add("旧词")                                   # add 也归一：不产生第二词条
+        self.assertEqual(e.name, "新词")
+        self.assertEqual(len(reg.entries), 1)
+        # 默认不传 alias_map：行为与旧版完全一致（ingest 主路径不受影响）
+        reg_default = TagRegistry(entries=[TagEntry("新词", TIER_DOMAIN)])
+        self.assertFalse(reg_default.contains("旧词"))
+        self.assertEqual([h.name for h in reg_default.match("含旧词的标题")], [])
 
 
 class TestMergeFinal(unittest.TestCase):
