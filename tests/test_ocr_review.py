@@ -184,12 +184,75 @@ class TestEnrichCrossConfirm(unittest.TestCase):
         art = self._art(conf=0.4)
         seen = []
         with mock.patch("vllm_kb.ocr.ppocr_second_opinion",
-                        side_effect=lambda p, pp_python="", pp_pythonpath="":
+                        side_effect=lambda p, pp_python="", pp_pythonpath="", pp_base="":
                             seen.append((pp_python, pp_pythonpath)) or None):
             enrich_ocr_artifact(art, "x.png", min_confidence=0.6,
                                 pp_python="/usr/bin/python3",
                                 pp_pythonpath="/opt/ppdeps")
         self.assertEqual(seen, [("/usr/bin/python3", "/opt/ppdeps")])
+
+    def test_pp_base_passthrough_and_http(self):
+        """ocr_pp_base（独立 PP-OCR 服务）优先于子进程模式：enrich 透传 + HTTP 走 custom 协议。"""
+        art = self._art(conf=0.4)
+        seen = []
+        with mock.patch("vllm_kb.ocr.ppocr_second_opinion",
+                        side_effect=lambda p, pp_python="", pp_pythonpath="", pp_base="",
+                        timeout=0: seen.append((pp_python, pp_base)) or "VL文本"):
+            enrich_ocr_artifact(art, "x.png", min_confidence=0.6, pp_base="http://ppocr:8100")
+        self.assertEqual(seen, [("", "http://ppocr:8100")])   # pp_base 透传
+        self.assertEqual(art.confidence_source, "cross_confirmed")
+
+        # 服务模式端到端（mock HTTP 层）：ppocr_second_opinion(pp_base=...) → POST {base}/ocr
+        from vllm_kb import ocr as ocr_mod
+
+        seen_calls = []
+
+        def fake_post(url, body, api_key="", timeout=0):
+            seen_calls.append((url, body))
+            return {"text": "VL文本", "confidence": 0.9}
+
+        with mock.patch.object(ocr_mod, "_post_json", side_effect=fake_post), \
+                mock.patch.object(ocr_mod, "_read_image_bytes", return_value=(b"fakepng", "png")), \
+                mock.patch.object(ocr_mod, "_PP_HTTP_FAILED", False):
+            pp = ocr_mod.ppocr_second_opinion("x.png", pp_base="http://ppocr:8100/")
+        self.assertEqual(pp, "VL文本")
+        url, body = seen_calls[0]
+        self.assertEqual(url, "http://ppocr:8100/ocr")       # 尾斜杠已去除
+        self.assertEqual(body["image"], "ZmFrZXBuZw==")      # 图片按 custom 协议 base64 传输
+        self.assertEqual(body["filename"], "x.png")
+
+    def test_pp_http_failure_degrades(self):
+        """PP 服务不可用 → 返回 None 且本次构建不再尝试（_PP_HTTP_FAILED 标记）。"""
+        from vllm_kb import ocr as ocr_mod
+
+        with mock.patch.object(ocr_mod, "_read_image_bytes", return_value=(b"fakepng", "png")), \
+                mock.patch.object(ocr_mod, "_post_json",
+                                  side_effect=ocr_mod.OcrApiError("conn refused")), \
+                mock.patch.object(ocr_mod, "_PP_HTTP_FAILED", False):
+            self.assertIsNone(ocr_mod.ppocr_second_opinion("x.png", pp_base="http://ppocr:8100"))
+            # 失败置位后（真实模块级标记已 True）第二次调用直接短路——恢复标记避免影响其他测试
+            self.assertTrue(ocr_mod._PP_HTTP_FAILED)
+        with mock.patch.object(ocr_mod, "_PP_HTTP_FAILED", True), \
+                mock.patch.object(ocr_mod, "_post_json") as post:
+            self.assertIsNone(ocr_mod.ppocr_second_opinion("x.png", pp_base="http://ppocr:8100"))
+            post.assert_not_called()
+
+    def test_pp_base_config_parsing(self):
+        """ocr_config_from_cfg 解析 ocr_pp_base（image 源字段）。"""
+        from vllm_kb.config import AppConfig
+        from vllm_kb.ocr import ocr_config_from_cfg
+
+        cfg = AppConfig.model_validate({
+            "sources": [{"id": "images", "type": "image", "ocr_provider": "api",
+                         "ocr_api_base": "http://vlm-ocr:8000/v1",
+                         "ocr_pp_base": "http://ppocr:8100"}],
+        })
+        oc = ocr_config_from_cfg(cfg)
+        self.assertEqual(oc.pp_base, "http://ppocr:8100")
+        cfg2 = AppConfig.model_validate({
+            "sources": [{"id": "images", "type": "image"}],
+        })
+        self.assertEqual(ocr_config_from_cfg(cfg2).pp_base, "")
 
     def test_subproc_text_skips_noise_lines(self):
         """PpocrSubprocess.text 容错：空行/库打印混入的非 JSON 行被跳过，JSON 行命中。"""

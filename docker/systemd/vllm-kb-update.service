@@ -1,0 +1,24 @@
+# 每日自动更新 systemd 范例（root 或部署用户）。按实际路径修改三处：
+#   /opt/vllm-kb       仓库根目录
+#   /var/log/vllm-kb   日志目录（mkdir -p 并授权）
+#   update 参数        见 docker/scripts/daily-update.sh（--with-graph 含图停机窗口）
+#
+# 安装：
+#   sudo cp docker/systemd/vllm-kb-update.* /etc/systemd/system/
+#   sudo mkdir -p /var/log/vllm-kb
+#   sudo systemctl daemon-reload && sudo systemctl enable --now vllm-kb-update.timer
+
+[Unit]
+Description=vllm-kb nightly incremental update (docker compose)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/vllm-kb
+# 全栈部署换：Environment=COMPOSE_FILE=docker/docker-compose.full.yml
+ExecStart=/usr/bin/docker compose -f docker/docker-compose.kb.yml run --rm kb-build update
+# 含图重建的完整范例（图需 Kùzu 单写者，先停 kb-api 再建）：
+# ExecStart=/opt/vllm-kb/docker/scripts/daily-update.sh --with-graph
+StandardOutput=append:/var/log/vllm-kb/update.log
+StandardError=append:/var/log/vllm-kb/update.log
+# 增量更新马拉松式长跑（首次全量可能数十小时）——不设 TimeoutStartSec 上限
+TimeoutStartSec=0

@@ -1,0 +1,144 @@
+# vllm-kb 全栈：一键拉起 kb + embedding + OCR 主引擎 + PP-OCR 第二意见。
+#
+#   docker compose -f docker/docker-compose.full.yml up -d
+#
+# 服务拓扑（全部经 compose 内网互访，仅 kb 两端口对外必需）：
+#   kb-api :8000      只读检索 API（/ocr 请求期 OCR 也走本栈）
+#   kb-review :8010   审核工作台
+#   kb-build          构建流水线（tools profile，同 kb.yml）
+#   vllm-embedding :8200   vLLM 部署 bge-m3（/v1/embeddings）
+#   vllm-ocr :8201         vLLM 部署 OCR 视觉模型（OpenAI 兼容 chat/completions + logprobs）
+#   ppocr :8100            PP-OCR CPU 独立服务（custom 协议，第二意见复核 + 兜底 OCR）
+#
+# kb 侧接线（经部署环境变量覆盖，不改 config.json）：
+#   embedding.base_url   ← http://vllm-embedding:8200/v1
+#   images.ocr_api_base  ← http://vllm-ocr:8201/v1（openai 模式，logprobs 置信度）
+#   images.ocr_pp_base   ← http://ppocr:8100（第二意见复核）
+# 仍需在 config.json 声明 images 来源（type=image、ocr_provider=api、enabled 可为 false）。
+#
+# GPU：vLLM 服务默认需要 GPU。NVIDIA 见下方 deploy.resources；昇腾把两个 image 换成
+# ghcr.io/vllm-project/vllm-ascend 并按业务环境挂 /dev/davinci*。
+name: vllm-kb-full
+
+services:
+  vllm-embedding:
+    image: ${VLLM_EMBEDDING_IMAGE:-vllm/vllm-openai:latest}
+    restart: unless-stopped
+    command: ["--model", "${VLLM_EMBEDDING_MODEL:-BAAI/bge-m3}",
+              "--task", "embed", "--host", "0.0.0.0", "--port", "8200"]
+    ports:
+      - "8200:8200"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    # NVIDIA GPU（按需改 count / device_ids；昇腾换 devices 挂卡）
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+  vllm-ocr:
+    image: ${VLLM_OCR_IMAGE:-vllm/vllm-openai:latest}
+    restart: unless-stopped
+    # max-model-len 覆盖大截图场景（OCR 模型上下文一般不大，按模型规格调整）
+    command: ["--model", "${VLLM_OCR_MODEL:-PaddlePaddle/PaddleOCR-VL}",
+              "--host", "0.0.0.0", "--port", "8201", "--max-model-len", "16384"]
+    ports:
+      - "8201:8201"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    # deploy: 同上按需挂 GPU
+
+  ppocr:
+    build:
+      context: ..
+      dockerfile: docker/ppocr.Dockerfile
+    image: vllm-kb/ppocr:latest
+    restart: unless-stopped
+    environment:
+      PPOCR_WORKERS: ${PPOCR_WORKERS:-2}
+    ports:
+      - "8100:8100"
+    volumes:
+      - ppocr-models:/models
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8100/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  kb-api:
+    build:
+      context: ..
+      dockerfile: docker/kb.Dockerfile
+    image: vllm-kb/kb:latest
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../data:/app/data
+      - ../config.json:/app/config.json
+    environment:
+      VLLM_KB_EMBEDDING_BASE_URL: http://vllm-embedding:8200/v1
+      VLLM_KB_OCR_API_BASE: http://vllm-ocr:8201/v1
+      VLLM_KB_OCR_API_MODE: openai
+      VLLM_KB_OCR_API_MODEL: ${VLLM_OCR_MODEL:-PaddlePaddle/PaddleOCR-VL}
+      VLLM_KB_OCR_PP_BASE: http://ppocr:8100
+      VLLM_KB_OCR_TIMEOUT: ${VLLM_KB_OCR_TIMEOUT:-300}
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      - vllm-embedding
+      - vllm-ocr
+      - ppocr
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  kb-review:
+    image: vllm-kb/kb:latest
+    build:
+      context: ..
+      dockerfile: docker/kb.Dockerfile
+    restart: unless-stopped
+    command: ["python", "scripts/review_ui.py", "--host", "0.0.0.0", "--port", "8010"]
+    ports:
+      - "8010:8010"
+    volumes:
+      - ../data:/app/data
+      - ../config.json:/app/config.json
+    env_file:
+      - path: .env
+        required: false
+
+  kb-build:
+    image: vllm-kb/kb:latest
+    build:
+      context: ..
+      dockerfile: docker/kb.Dockerfile
+    profiles: ["tools"]
+    entrypoint: ["python", "scripts/maintain.py"]
+    environment:
+      VLLM_KB_EMBEDDING_BASE_URL: http://vllm-embedding:8200/v1
+      VLLM_KB_OCR_API_BASE: http://vllm-ocr:8201/v1
+      VLLM_KB_OCR_API_MODE: openai
+      VLLM_KB_OCR_API_MODEL: ${VLLM_OCR_MODEL:-PaddlePaddle/PaddleOCR-VL}
+      VLLM_KB_OCR_PP_BASE: http://ppocr:8100
+      VLLM_KB_OCR_TIMEOUT: ${VLLM_KB_OCR_TIMEOUT:-300}
+    volumes:
+      - ../data:/app/data
+      - ../config.json:/app/config.json
+    env_file:
+      - path: .env
+        required: false
+
+volumes:
+  hf-cache:
+  ppocr-models:

@@ -1,0 +1,67 @@
+# vllm-kb 单栈：一键拉起知识库检索功能（kb-api + kb-review）。
+#
+# 使用前提（宿主机，仓库根目录）：
+#   1. cp config.example.json config.json   # 并按 docs/quickstart.md 填好 embedding 端点
+#   2. cp docker/.env.example docker/.env   # 填 GITHUB_TOKEN / EMBEDDING_API_KEY
+#   docker compose -f docker/docker-compose.kb.yml up -d
+#
+# 首次构建数据 / 日常更新（kb-build 是 tools profile，不随 up 启动）：
+#   docker compose -f docker/docker-compose.kb.yml run --rm kb-build deploy
+#   docker compose -f docker/docker-compose.kb.yml run --rm kb-build update
+#
+# 注意：config.json 与 data/ 由宿主机挂载进容器——重建容器、重建镜像都不动数据。
+name: vllm-kb
+
+services:
+  kb-api:
+    build:
+      context: ..
+      dockerfile: docker/kb.Dockerfile
+    image: vllm-kb/kb:latest
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../data:/app/data
+      - ../config.json:/app/config.json
+    env_file:
+      - path: .env
+        required: false
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  kb-review:
+    image: vllm-kb/kb:latest
+    build:
+      context: ..
+      dockerfile: docker/kb.Dockerfile
+    restart: unless-stopped
+    command: ["python", "scripts/review_ui.py", "--host", "0.0.0.0", "--port", "8010"]
+    ports:
+      - "8010:8010"
+    volumes:
+      - ../data:/app/data
+      - ../config.json:/app/config.json
+    env_file:
+      - path: .env
+        required: false
+
+  # 构建流水线（deploy / update / graph 子命令）。tools profile：不随 up 启动，
+  # 用 `docker compose ... run --rm kb-build <子命令>` 手工触发，或经 docker/scripts/daily-update.sh。
+  kb-build:
+    image: vllm-kb/kb:latest
+    build:
+      context: ..
+      dockerfile: docker/kb.Dockerfile
+    profiles: ["tools"]
+    entrypoint: ["python", "scripts/maintain.py"]
+    volumes:
+      - ../data:/app/data
+      - ../config.json:/app/config.json
+    env_file:
+      - path: .env
+        required: false

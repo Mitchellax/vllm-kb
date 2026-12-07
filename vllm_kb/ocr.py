@@ -166,6 +166,10 @@ class OcrConfig:
     # 的容器场景用 `pip install --target=/opt/ppdeps ...` 隔离安装 + 此字段指向该目录——
     # **主进程环境零改动**（不遮蔽系统 numpy/pandas，opencv 硬 pin 的副本只在子进程生效）。
     pp_pythonpath: str = ""
+    # PP-OCR 独立服务（image 源 `ocr_pp_base`，如 http://ppocr:8100）：容器部署形态——
+    # PP-OCR 拆成独立 FastAPI 服务（docker/ppocr/），经 custom 协议（POST {base}/ocr）
+    # 调用。设置后优先于 pp_python 子进程模式；主进程零 paddle 依赖且天然带超时。
+    pp_base: str = ""
     extra: dict = field(default_factory=dict)
 
     @property
@@ -252,6 +256,7 @@ def ocr_config_from_cfg(cfg) -> Optional[OcrConfig]:
         second_opinion=as_bool(sc.get("ocr_second_opinion"), default=True),
         pp_python=str(sc.get("ocr_pp_python", "") or ""),
         pp_pythonpath=str(sc.get("ocr_pp_pythonpath", "") or ""),
+        pp_base=str(sc.get("ocr_pp_base", "") or ""),
     )
 
 
@@ -444,12 +449,34 @@ class PpocrSubprocess:
             self.p.kill()
 
 
-def ppocr_second_opinion(img_path, pp_python: str = "", pp_pythonpath: str = "") -> "str | None":
+# PP-OCR 独立服务（ocr_pp_base）失败标记：HTTP 不可达/协议错时置位，本次构建不再尝试
+_PP_HTTP_FAILED = False
+
+
+def _ppocr_via_http(img_path, pp_base: str, timeout: int = 0) -> str:
+    """经独立 PP-OCR 服务取第二意见文本（custom 协议：POST {base}/ocr）。
+
+    与主 OCR 的 api/custom 模式同协议（_ocr_via_custom），服务端见 docker/ppocr/。
+    失败上抛异常，由 ppocr_second_opinion 统一降级为 None（不阻塞主流程）。
+    """
+    raw, ext = _read_image_bytes(img_path)
+    b64 = base64.b64encode(raw).decode()
+    name = str(img_path).rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    body = {"image": b64, "filename": name or f"image.{sniff_image_ext(raw, ext or 'png')}"}
+    data = _post_json(pp_base.rstrip("/") + "/ocr", body, "", timeout=timeout or _HTTP_TIMEOUT)
+    return str(data.get("text", "") or "")
+
+
+def ppocr_second_opinion(img_path, pp_python: str = "", pp_pythonpath: str = "",
+                         pp_base: str = "", timeout: int = 0) -> "str | None":
     """本地 PP-OCR（v5/v6 det+rec）第二意见文本。不可用/失败 → None（不阻塞主流程）。
 
     PP 不审 layout：全量文本流，与 VL 的版面取舍会有系统性"分歧"（侧栏/目录）——
     其一致度只用于**低置信结果的复核翻案**，高置信结果的分歧是预期误报（不进队列）。
-    可选依赖三种模式：
+    可选依赖四种模式（优先级从上到下）：
+    - pp_base 指向独立 PP-OCR 服务（如 `http://ppocr:8100`）：**HTTP 容器形态**——
+      PP-OCR 拆成独立 FastAPI 服务（docker/ppocr/），主进程零 paddle 依赖，
+      超时由 HTTP 客户端保证（子进程模式的管道读无超时问题不复存在）；
     - pp_python 为空（默认）：同进程懒 import paddleocr——主 venv 可自由安装时用；
     - pp_python 指向独立解释器（如 `~/ppvenv/bin/python`）：**子进程长驻隔离**——
       vllm-ascend 共享 venv 场景必用（主 venv 零 paddle/opencv 改动）；
@@ -458,7 +485,18 @@ def ppocr_second_opinion(img_path, pp_python: str = "", pp_pythonpath: str = "")
       numpy/pandas/opencv 零改动（paddlex 的 opencv==4.10.0.84 硬 pin 副本只在子进程生效）。
     paddle 3.3.1 CPU 的 oneDNN+PIR 兼容 bug 用 enable_mkldnn=False 规避。
     """
-    global _PPOCR_ENGINE, _PPOCR_FAILED, _PP_SUBPROC, _PP_SUBPROC_FAILED
+    global _PPOCR_ENGINE, _PPOCR_FAILED, _PP_SUBPROC, _PP_SUBPROC_FAILED, _PP_HTTP_FAILED
+    if pp_base.strip():
+        # ---- 独立服务模式（容器部署形态，优先于子进程/同进程） ----
+        if _PP_HTTP_FAILED:
+            return None
+        try:
+            return _ppocr_via_http(img_path, pp_base.strip(), timeout=timeout)
+        except Exception as e:  # noqa: BLE001 —— 服务不可用只降级不阻塞
+            print(f"[ocr] PP 服务复核不可用（{type(e).__name__}: {e}）"
+                  f"——本次构建不再尝试（检查 ocr_pp_base 地址与 ppocr 服务状态）", flush=True)
+            _PP_HTTP_FAILED = True
+            return None
     if pp_python.strip():
         # ---- 子进程隔离模式 ----
         if _PP_SUBPROC_FAILED:
@@ -515,12 +553,13 @@ def ppocr_second_opinion(img_path, pp_python: str = "", pp_pythonpath: str = "")
 def enrich_ocr_artifact(art: "OcrArtifact", img_path, *, min_confidence: float,
                         cross_threshold: float = DEFAULT_CROSS_THRESHOLD,
                         enabled: bool = True, pp_python: str = "",
-                        pp_pythonpath: str = "",
+                        pp_pythonpath: str = "", pp_base: str = "",
                         save=None, image_ref: str = "") -> bool:
     """OCR 产物双引擎增强（in place）：第二意见复核（幂等）+ 低置信翻案判定。
 
     - **enabled=False 直接跳过**（`ocr_second_opinion: false`——复核单独开关，主 OCR
       是外部 API 不受影响）；PP 懒加载失败也自动跳过；
+    - **pp_base**：独立 PP-OCR 服务地址（容器部署形态，优先）；
     - **pp_python**：独立解释器路径（子进程隔离模式，vllm-ascend 共享 venv 必用）；
     - PP 全量复核：art.second_opinion 为空才跑（ocr.json 缓存幂等）；
     - **翻案**：低置信（无结构异常）+ PP 一致 ≥cross_threshold → confidence 提到
@@ -533,7 +572,7 @@ def enrich_ocr_artifact(art: "OcrArtifact", img_path, *, min_confidence: float,
     changed = False
     if enabled and not art.second_opinion:
         pp = ppocr_second_opinion(img_path, pp_python=pp_python,
-                                  pp_pythonpath=pp_pythonpath)
+                                  pp_pythonpath=pp_pythonpath, pp_base=pp_base)
         if pp is not None:
             art.second_opinion = {"engine": "PP-OCR(local)", "text": pp,
                                   "agree": round(score_pair(pp, art.text or ""), 4)}

@@ -1,0 +1,12 @@
+# PP-OCR 独立服务依赖（paddle 全家桶只进本容器，不进 kb 主镜像）
+#
+# 版本选择：
+# - paddlepaddle==3.2.2：aarch64（鲲鹏/昇腾容器）PyPI 上限 3.2.2；x86_64 亦兼容。
+#   3.2.x 的 PIR 加载 segfault 由 app.py 的 NEWIR_BLOCKLIST patch 规避；
+#   3.3.1 CPU 的 oneDNN 兼容 bug 由 enable_mkldnn=False 规避。
+# - paddle 链依赖 pin numpy<2——本服务与 kb 主镜像（numpy>=2）物理隔离，互不影响。
+paddlepaddle==3.2.2
+paddleocr>=3.7,<4
+fastapi>=0.110
+uvicorn>=0.29
+pillow>=9.0
