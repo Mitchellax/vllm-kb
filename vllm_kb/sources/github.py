@@ -44,7 +44,7 @@ class GithubSource(BaseSource):
         "transport_backoff_max_seconds": "传输退避上限秒",
         "graphql_page_size": "GraphQL 单页条数（弱网可调小）",
         "comments_page_size": "评论单页条数（弱网可调小）",
-        "incremental_transport": "增量窗口传输（rest 默认 | graphql：大窗口补采减少 REST 配额消耗）",
+        "incremental_transport": "增量窗口传输（rest 默认 | graphql：大页加速）；运行时可用 --quick / pull_quick 临时切 graphql 不改配置",
         "raw_dir": "原始数据目录（默认 data/raw/{id}）",
         "checkpoint_file": "断点文件（默认 data/checkpoints/{id}.json）",
     }
@@ -70,6 +70,12 @@ class GithubSource(BaseSource):
         """增量拉取。since 显式覆盖窗口起点（水位线修复/历史补采）；不传 = 常规
         增量（水位线存在即增量，缺失自动全量初始化）。"""
         return self._pull_with_limit(limit, since=since)
+
+    def pull_quick(self, limit: Optional[int] = None,
+                   since: Optional[str] = None) -> int:
+        """快速补采：本次窗口走查切 GraphQL 大页（内联评论，REST 配额消耗最小），
+        不改 incremental_transport 配置。大窗口补采/历史修复用；稳态增量走 rest。"""
+        return self._pull_with_limit(limit, since=since, transport="graphql")
 
     def pull_missing(self, limit: Optional[int] = None) -> int:
         """对账审计：从头枚举全历史，跳过 raw∪checkpoint 已有，只拉缺失。"""

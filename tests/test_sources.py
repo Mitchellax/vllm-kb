@@ -157,6 +157,26 @@ class TestSources(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    def test_pull_quick_capability(self):
+        """pull_quick 能力：GithubSource 覆写为切 graphql 传输；默认实现回落常规拉取。"""
+        import tempfile
+
+        from unittest import mock
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            src = GithubSource(SourceCfg(id="gh", type="github", repo="vllm-project/vllm-ascend",
+                                         token="fake"), Path(tmp.name))
+            seen: list[dict] = []
+            with mock.patch.object(src.puller, "pull",
+                                   side_effect=lambda **kw: seen.append(kw) or 1):
+                src.pull_quick(limit=99, since="2026-08-20T00:00:00Z")
+            self.assertEqual(seen, [{"since": "2026-08-20T00:00:00Z",
+                                     "transport": "graphql"}])
+            self.assertEqual(src.puller.max_issues, 99)
+        finally:
+            tmp.cleanup()
+
     def test_process_source_passes_since_to_pull(self):
         """回归（同上）：pipeline.process_source 的 since 透传到 src.pull（端到端契约）。"""
         import contextlib
@@ -196,6 +216,28 @@ class TestSources(unittest.TestCase):
 
                 _s._REGISTRY.pop("recording")
             self.assertEqual(seen, [{"limit": 50, "since": "2026-08-20T00:00:00Z"}])
+        finally:
+            tmp.cleanup()
+
+    def test_process_source_quick_passthrough(self):
+        """quick=True → src.pull_quick（默认实现回落 self.pull(limit, since)）。"""
+        import contextlib
+        import io
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            root = Path(tmp.name)
+            src = create_source(SourceCfg(id="md2", type="markdown", path=str(root / "i2")), root)
+            calls: list = []
+            with mock.patch.object(src, "pull",
+                                   side_effect=lambda limit=None, since=None:
+                                       calls.append((limit, since)) or 0):
+                from vllm_kb import pipeline
+
+                pipeline.process_source(src, cfg=None, pull=True, limit=10,
+                                        since="2026-01-01T00:00:00Z", quick=True)
+            self.assertEqual(calls, [(10, "2026-01-01T00:00:00Z")])
         finally:
             tmp.cleanup()
 

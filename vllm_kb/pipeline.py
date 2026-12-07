@@ -212,19 +212,25 @@ def process_source(src: BaseSource, cfg: AppConfig, pull: bool, limit: int | Non
                    missing: bool = False,
                    numbers: list[int] | None = None,
                    force_numbers: bool = False,
-                   since: str | None = None) -> dict:
+                   since: str | None = None,
+                   quick: bool = False) -> dict:
     """处理单个来源：拉取(可选) -> canonical -> 追加统一 canonical -> 增量入库。
 
     since：增量窗口起点显式覆盖（仅 GitHub 来源生效）——水位线修复/历史补采用
     （正常拉取不要传，避免重复翻大窗口）。
+    quick：本次窗口走查切大页传输（GitHub 源切 graphql，REST 配额消耗最小）——
+    大窗口补采加速用；文件型来源无传输概念，quick 回落常规拉取。
     """
     if pull:
         # 拉取意图按能力方法分派（BaseSource 默认实现兜底，不再 isinstance 分支）：
         # numbers > missing > 常规拉取（单入口：水位线自动分派增量/全量）。
+        # quick 是常规拉取的传输修饰（大页加速），不是独立意图。
         if numbers:
             n = src.pull_numbers(numbers, force=force_numbers, limit=limit)
         elif missing:
             n = src.pull_missing(limit=limit)
+        elif quick:
+            n = src.pull_quick(limit=limit, since=since)
         else:
             n = src.pull(limit=limit, since=since)
         print(f"[build] 来源 {src.id} ({src.type}) 拉取新增 {n} 条")
@@ -248,7 +254,8 @@ def process_source(src: BaseSource, cfg: AppConfig, pull: bool, limit: int | Non
 def run_build(cfg: AppConfig, pull: bool = True, limit: int | None = None,
               missing: bool = False,
               numbers: list[int] | None = None,
-              force_numbers: bool = False, since: str | None = None) -> dict:
+              force_numbers: bool = False, since: str | None = None,
+              quick: bool = False) -> dict:
     """逐来源处理（先配置在前的来源）。全量马拉松期间，先完成的来源立即可用。
 
     **来源级隔离**（部署韧性）：任一来源失败只打印告警并**继续处理其余来源**，不中止
@@ -264,7 +271,8 @@ def run_build(cfg: AppConfig, pull: bool = True, limit: int | None = None,
         try:
             stats = process_source(src, cfg, pull, limit,
                                    missing=missing, numbers=numbers,
-                                   force_numbers=force_numbers, since=since)
+                                   force_numbers=force_numbers, since=since,
+                                   quick=quick)
             grand["pulled"] += stats.get("pulled", 0)
             grand["ingested_docs"] += stats.get("docs", 0)
             if stats.get("vector_backend"):
@@ -324,6 +332,10 @@ def main() -> None:
                     help="显式覆盖增量窗口起点（如 2026-08-20T00:00:00Z）。"
                          "用途：水位线修复/历史补采——正常拉取不要传，避免重复翻大窗口。"
                          "窗口按 updatedAt 定义，建议比预期缺口起点再早几天以覆盖边界条目")
+    ap.add_argument("--quick", action="store_true",
+                    help="本次窗口走查切 GraphQL 大页（内联评论，REST 配额消耗最小）——"
+                         "大窗口补采（常与 --since 搭配）加速用；不改 incremental_transport "
+                         "配置；文件型来源忽略")
     ap.add_argument("--pull-missing", action="store_true",
                     help="对账审计动词：从头枚举，跳过 raw/checkpoint 已有编号，只拉缺失"
                          "（补历史旧条目；与 --incremental 互斥）")
@@ -381,7 +393,7 @@ def main() -> None:
     grand = run_build(cfg, pull=not args.skip_pull, limit=args.limit,
                       missing=args.pull_missing,
                       numbers=numbers, force_numbers=args.force_numbers,
-                      since=args.since)
+                      since=args.since, quick=args.quick)
     print(f"[build] 本轮汇总: {grand}")
     print("[build] 提示：中途 Ctrl-C 后重跑同一命令即断点续传；逐来源处理，先完成的来源已可用。")
     _report_and_exit(grand, strict=args.strict)

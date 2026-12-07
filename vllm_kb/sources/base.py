@@ -400,6 +400,12 @@ class BaseSource(ABC):
         """补差拉取：从头枚举，只拉缺失条目。默认 = 全量重扫。"""
         return self.pull(limit)
 
+    def pull_quick(self, limit: Optional[int] = None,
+                   since: Optional[str] = None) -> int:
+        """快速补采修饰（网络型：本次走查切大页传输加速，如 REST 窗口切 graphql）。
+        默认 = 常规拉取（文件型无传输概念，导入目录本就快）。"""
+        return self.pull(limit, since=since)
+
     def pull_numbers(self, numbers: list[int], force: bool = False,
                      limit: Optional[int] = None) -> int:
         """按编号单条补拉（REST，无需 GraphQL token）。默认 = 全量重扫

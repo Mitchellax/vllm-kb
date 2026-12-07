@@ -1292,6 +1292,73 @@ class TestPullModes(unittest.TestCase):
             self.assertEqual(cp["graphql"]["prs_since"], "2026-02-01T00:00:00Z")
             self.assertIsNone(cp["graphql"].get("rest_window"))  # 走完清续传态
 
+    def test_pull_transport_override_quick(self):
+        """transport 运行时覆盖：--quick（graphql）优先于 incremental_transport 配置（rest），
+        不改配置；None = 用配置值。"""
+        import tempfile
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as td:
+            puller = self._make_puller(td, since="2026-01-10T00:00:00Z",
+                                       transport="rest")  # 配置是 rest
+            gql_calls = {"n": 0}
+            rest_calls = {"n": 0}
+            pages = iter([
+                {"issues": {"totalCount": 1,
+                            "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
+                            "nodes": [_node(5, created_at="2026-02-01T00:00:00Z")]}},
+            ])
+            prs = iter([{"pullRequests": {"totalCount": 0,
+                                          "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                          "nodes": []}}])
+
+            def fake_request(query, variables):
+                gql_calls["n"] += 1
+                if "issues" in query:
+                    self.assertEqual(variables["filter"], {"since": "2026-01-10T00:00:00Z"})
+                return next(pages) if "issues" in query else next(prs)
+
+            puller._graphql_request = fake_request
+
+            def unexpected_get(url, params=None):
+                rest_calls["n"] += 1
+                raise AssertionError("transport=graphql 时不应走 REST 走查")
+
+            puller._get = unexpected_get
+            with redirect_stdout(StringIO()):
+                n = puller.pull(transport="graphql")
+            self.assertEqual(n, 1)
+            self.assertGreater(gql_calls["n"], 0)
+            self.assertEqual(rest_calls["n"], 0)
+            cp = puller._load_checkpoint()
+            self.assertEqual(cp["graphql"]["issues_since"], "2026-02-01T00:00:00Z")
+
+            # transport=None → 用配置值（rest）：走 REST 走查（mock _get）
+            puller2 = self._make_puller(td, since="2026-01-10T00:00:00Z", transport="rest")
+
+            class _Resp:
+                def __init__(self, payload, links=None):
+                    self._payload = payload
+                    self.links = links or {}
+                    self.status_code = 200
+
+                def json(self):
+                    return self._payload
+
+            rest_seen = []
+
+            def fake_get(url, params=None):
+                if params and "since" in params:
+                    rest_seen.append(1)
+                    return _Resp([])
+                raise AssertionError(f"unexpected url: {url}")
+
+            puller2._get = fake_get
+            with redirect_stdout(StringIO()):
+                puller2.pull(transport=None)
+            self.assertGreater(len(rest_seen), 0, "transport=None 应走配置的 rest")
+
     def test_pull_rest_resumes_from_checkpoint(self):
         """REST 走查断点续传：checkpoint 记 (窗口起点, 页码)，中断后从页码续拉。"""
         import tempfile

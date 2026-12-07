@@ -25,15 +25,20 @@
   起点与游标）；
 - `--since <ISO8601>` 显式覆盖窗口起点，用于水位线修复或历史补采；建议比预期
   缺口起点再早几天以覆盖边界条目；
+- `--quick` 本次窗口走查切 GraphQL 大页（内联评论，REST 配额消耗最小）——
+  大窗口补采（常与 `--since` 搭配）加速用，不改 `incremental_transport` 配置；
+  文件型来源忽略；
 - `--incremental` 是兼容别名（无行为差异——增量即默认行为）。
 
 两个修复动词不走范围判断：`--pull-missing`（对账审计：从头枚举全历史，跳过
 raw/checkpoint 已有编号，只拉缺失）与 `--numbers 9749`（REST 定向补拉，无需
 GraphQL token）。
 
-窗口走查的传输可按来源配置 `incremental_transport` 选择：`rest`（默认，
+窗口走查的传输默认按来源配置 `incremental_transport` 选择：`rest`（默认，
 issues+PRs 一条端点统一服务端过滤，候选枚举轻量，仅新增/重拉条目才逐条完整
-获取）或 `graphql`（内联评论大页，大窗口补采可切它减少 REST 配额消耗）。
+获取）或 `graphql`（内联评论大页）。`--quick` 是它的运行时覆盖（优先于配置，
+不改文件）；大窗口补采切 graphql、稳态增量走 rest——传输声明见适配器的
+`CONFIG_KEYS`（`vllm_kb/sources/github.py`）。
 
 维护统一用 `maintain.py`（deploy/update 已编排好模式选择），细分脚本仅在需要
 精确控制时使用。弱网调优字段（重试预算 `transport_retries`、分页大小等）写在

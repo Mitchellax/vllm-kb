@@ -520,17 +520,23 @@ class GithubPuller:
     # numbers = REST 定向补拉。两者保留显式入口。
 
     def _pull_kind(self, cp: dict, g: dict, kind: str, since: str | None,
-                   missing: bool) -> tuple[int, int, int]:
+                   missing: bool, transport: str | None = None) -> tuple[int, int, int]:
         """单类条目的范围分派：missing 审计 > 增量窗口（水位线或 since 显式给出）>
         全量初始化（建立水位线）。
 
-        REST 走查一条端点同时覆盖 issues 与 PRs——transport=rest 时只在 issues
-        类执行一次（prs 类返回零计数），避免同类条目被第二遍重扫。"""
+        transport：本次窗口走查的传输覆盖（rest | graphql），None = 用配置值
+        （incremental_transport）。REST 走查一条端点同时覆盖 issues 与 PRs——
+        transport=rest 时只在 issues 类执行一次（prs 类返回零计数），避免同类
+        条目被第二遍重扫。"""
         if missing:
             return self._walk_full_graphql(cp, g, kind, missing=True)
         wm = since or g.get(f"{kind}_since")
         if wm:
-            if self.incremental_transport == "rest":
+            t = (transport or self.incremental_transport or "rest").lower()
+            if t not in ("rest", "graphql"):
+                print(f"[github:{self.id}] incremental_transport={t!r} 非法（rest|graphql），按 rest 处理")
+                t = "rest"
+            if t == "rest":
                 if kind == "prs":
                     return 0, 0, 0  # 已由 issues 类的 REST 走查一并覆盖
                 return self._walk_window_rest(cp, g, wm)
@@ -922,11 +928,15 @@ class GithubPuller:
 
     def pull(self, limit: Optional[int] = None, since: Optional[str] = None,
              missing: bool = False, numbers: Optional[list[int]] = None,
-             force_numbers: bool = False, incremental: bool = False) -> int:
+             force_numbers: bool = False, incremental: bool = False,
+             transport: Optional[str] = None) -> int:
         """唯一拉取口子（2026-12 单入口收敛）：把库追到最新，范围判断内部完成。
 
         incremental：兼容别名（旧调用方透传），接受但忽略——水位线存在即增量、
         缺失自动全量初始化，无需显式声明。
+        transport：本次窗口走查的传输覆盖（rest | graphql），仅增量窗口生效——
+        `--quick` 场景用（大窗口补采切 graphql 大页，不改 incremental_transport
+        配置）；None = 用配置值。全量枚举/补差/单条补拉不受影响。
 
         - **常规路径**（不给 numbers/missing）：逐类按水位线分派——
             水位线（{kind}_since）存在或 since 显式给出 → 时间窗增量
@@ -966,7 +976,8 @@ class GithubPuller:
         refresh_count = 0
         skip_count = 0
         for kind in (("issues", "prs") if self.include_prs else ("issues",)):
-            n, r, s = self._pull_kind(cp, g, kind, since=since, missing=missing)
+            n, r, s = self._pull_kind(cp, g, kind, since=since, missing=missing,
+                                      transport=transport)
             new_count += n
             refresh_count += r
             skip_count += s

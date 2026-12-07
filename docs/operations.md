@@ -129,7 +129,8 @@ docker/scripts/repull.sh --full        # 连 ppocr 镜像一起重建
 
 ```bash
 # 窗口起点取缺口起点之前几天（覆盖边界条目）；两个仓库各跑一轮
-python scripts/build_kb.py --since 2026-08-20T00:00:00Z
+# --quick：窗口走查切 GraphQL 大页（大补采的 REST 配额消耗最小），不改配置
+python scripts/build_kb.py --quick --since 2026-08-20T00:00:00Z
 ```
 
 补采完成后，在停机窗口跑 `maintain.py graph` 同步关系图（增量本身已把数据入库）。
