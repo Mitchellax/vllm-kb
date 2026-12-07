@@ -1,0 +1,109 @@
+# 数据来源
+
+知识库的数据来自两个方向：GitHub 社区自动采集，以及业务侧的人工导入。两者在
+`config.json` 的 `sources` 列表里声明，列表顺序即构建优先级（vllm-ascend 是主
+知识库，排第一）。每个来源有独立的 id，决定它的原始数据目录与断点文件位置。
+
+## GitHub 来源
+
+`type: github` 的来源按仓库采集 issues、PRs、评论与 timeline 事件。常用字段：
+
+- `max_issues: 0` 表示全量；`issue_state: all` 同时收 open 与 closed；
+- `fetch_comments` / `fetch_timeline` 控制评论与页面提及事件的采集（timeline
+  事件是建图 REFERENCES 边的原料）；
+- `token_env` 指定读取 token 的环境变量名（默认 `GITHUB_TOKEN`）。
+
+拉取只有**一个口子**：`build_kb.py`（或 `maintain.py` 编排）——范围判断内部完成，
+按水位线状态自动分派，无需选择模式：
+
+- **水位线缺失**（首次拉取/检查点重建）→ 全量枚举（CREATED_AT desc，游标断点
+  续传，马拉松式），干净走完自动建立水位线；
+- **水位线存在**（日常同步）→ 时间窗增量：窗口 = updatedAt ≥ 水位线，从最新往回
+  翻，越过窗口下界即停；新增条目 + 状态同步（关闭、重开、正文变化会重拉覆盖）；
+- **水位线只在干净走完时推进**——游标卡死、网络中断等中途失败不推进，下次拉取
+  原窗口重试（已拉条目幂等跳过）；增量窗口本身支持断点续传（checkpoint 记窗口
+  起点与游标）；
+- `--since <ISO8601>` 显式覆盖窗口起点，用于水位线修复或历史补采；建议比预期
+  缺口起点再早几天以覆盖边界条目；
+- `--incremental` 是兼容别名（无行为差异——增量即默认行为）。
+
+两个修复动词不走范围判断：`--pull-missing`（对账审计：从头枚举全历史，跳过
+raw/checkpoint 已有编号，只拉缺失）与 `--numbers 9749`（REST 定向补拉，无需
+GraphQL token）。
+
+窗口走查的传输可按来源配置 `incremental_transport` 选择：`rest`（默认，
+issues+PRs 一条端点统一服务端过滤，候选枚举轻量，仅新增/重拉条目才逐条完整
+获取）或 `graphql`（内联评论大页，大窗口补采可切它减少 REST 配额消耗）。
+
+维护统一用 `maintain.py`（deploy/update 已编排好模式选择），细分脚本仅在需要
+精确控制时使用。弱网调优字段（重试预算 `transport_retries`、分页大小等）写在
+来源配置里，中途调整不会让断点失效。
+
+## 业务来源导入
+
+文件型来源把"一个文件"当作"一篇文档"，统一约定：文件被发现后复制进
+`data/assets/`（内容寻址、不可变），解析产物进 `data/parsed/`，入库身份由路径
+指纹决定——同名路径内容变化会更新原文档，人工标签跟随。文件型文档默认
+`verification=unverified`（含 PDF）：来源可信度由置信度模型的官方文档基线承担，
+"expert 认证"回归人工本义，需在审核工作台补标（见
+[review-console.md](review-console.md)）。
+
+| type | 放置目录 | 说明 |
+|---|---|---|
+| markdown | `data/imports/md/` | 正文入库，图片自动收集为资产并走 OCR |
+| pdf | `data/imports/pdf/` | 文字层 + 表格结构化（表格进关系图供手册定义查询） |
+| word | `data/imports/word/` | docx/docm：标题样式转章节、表格转结构化 JSON、内嵌图片走资产 + OCR |
+| excel | `data/imports/engineer/…xlsx` | 登记表按行入库，schema-free（任意 sheet/列序）；表头键值对自动拼接 |
+| html | `data/imports/html/` | 浏览器另存的网页：正文去噪、表格与图片收割进图，保留来源 URL |
+
+导入操作统一是三步：把文件放进对应目录、在 config 启用对应来源、跑一次
+`maintain.py update`（或 `build_kb.py`）。之后可以在审核工作台的"文档管理"页
+确认入库结果。
+
+## 图片与 OCR 来源
+
+`type: image` 的来源不产生文档，它只声明"库里有哪些图片要 OCR"，以及 OCR 引擎
+怎么选（provider、置信度阈值、超时）。OCR 的完整机制（provider 体系、双模型
+审评、独立服务）单独成页：[ocr.md](ocr.md)。
+
+文档内嵌图片（Markdown/Word/网页里的图）不走这个来源，由各文件型来源自动收集，
+OCR 结果注入所属文档正文。
+
+## 删除语义：keep 与 mirror
+
+文件型来源的 `deletion_policy` 决定"源文件消失"时知识库怎么办：
+
+- **keep**（默认）：增量语义，从不自动删除。文件消失只记一条偏离告警，库里数据
+  保留。适合"文件可能临时移走"的场景。
+- **mirror**：本地原始数据优先，快照对账。连续两次构建缺席的文档自动进入回撤
+  流程——备份记录后四层删除（文档、分块、向量、图），并留下墓碑与"待实际删除"
+  审核项（可撤回）；文件重新出现则解除墓碑恢复入库资格。首轮启用时会做一次全量
+  对账，清掉开启前就已缺失的历史滞留。设计动机与取舍见
+  [archive/DESIGN-audited-git-source.md](../archive/DESIGN-audited-git-source.md)。
+
+无论哪种策略，**人工删除都是显式操作**：审核工作台"文档管理"页删除文档时，会
+登记墓碑（`deleted_docs`），此后任何构建路径都不会让它复活；撤回删除后才恢复
+入库资格。删除只动数据库记录，`data/assets/` 里的原始文件保留。
+
+## 新增一种来源（开发者）
+
+适配器层位于 `vllm_kb/sources/` 包（`base.py` 抽象基类、`file_base.py` 文件型
+中间层、各来源一个模块；设计与评估记录见
+[analysis/design-adapter-layer.md](../analysis/design-adapter-layer.md)）。接入步骤：
+
+1. **文档型来源**继承 `FileSource`：声明 `kind`（在 `doc_kinds.KINDS` 注册种类——
+   source_type/资产子目录/后缀/分块策略的唯一事实源）、`pull_noun`、`parsed_subdir`，
+   实现 `canonicalize()`；采集（导入目录发现 → 资产层复制 → 登记）由中间层的统一
+   `pull()` 提供，不需要自己写。
+2. **网络型来源**继承 `BaseSource` 并覆写能力方法：`pull(limit)` /
+   `pull_incremental(limit, since)` / `pull_missing(limit)` / `pull_numbers(...)`。
+   文件型来源不覆写——基类默认实现回落到全量重扫（幂等重扫导入目录）。
+3. 声明 `CONFIG_KEYS`（key → 一句话说明）：这是该来源配置键的唯一权威，构造时
+   对未知键打告警；同时在 `config.example.json` 的 `sources` 注释里同步说明。
+4. 注册 `type`（`sources/__init__.py` 的 `_REGISTRY`）。
+5. 跑护栏测试：`test_doc_kinds`（声明表一致性）、`test_sources`（注册表/能力契约）。
+
+pipeline 按调用意图直接分派拉取（numbers > missing > incremental > 全量），
+不按来源类型分支——来源不支持的能力继承默认实现即可，不需要自己写占位方法。
+`from vllm_kb.sources import XSource` 的旧导入路径全部保持可用（包 `__init__`
+re-export）。

@@ -105,7 +105,7 @@ def register(app, ctx) -> None:
             raise HTTPException(
                 status_code=400,
                 detail=(f"请求期 OCR 需要 ocr_provider=api（当前 {oc.provider}）；"
-                        "本地 OCR 不在服务端执行（见 docs/USAGE.md「图片 OCR」）"))
+                        "本地 OCR 不在服务端执行（见 docs/wiki/ocr.md）"))
         if not oc.api_base:
             raise HTTPException(status_code=400, detail="ocr_api_base 未配置（OCR 服务地址）")
         if oc.mode == "openai" and not oc.model:

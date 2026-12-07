@@ -1,6 +1,6 @@
 """mirror 来源对账（本地原始数据优先）：快照 + 宽限期 + 自动回撤删除。
 
-设计：docs/DESIGN-audited-git-source.md（审计驱动 git 文档来源，PR 合入落盘 /
+设计：docs/archive/DESIGN-audited-git-source.md（审计驱动 git 文档来源，PR 合入落盘 /
 回撤 PR 删文件）。`deletion_policy: keep`（默认）的来源**完全不经此路径**。
 
 - 快照 `data/source_state/<source_id>.json`：`{source_id: 连续缺席构建次数}`；

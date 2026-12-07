@@ -3,7 +3,7 @@
 > 状态：设计草案（V1），作为 Phase 2 数据工程的起点。
 > 注（2026 更新）：正文提及的 `--recanonicalize` 参数已更名为独立脚本
 > `scripts/build_canonical.py`（只再生 canonical 不入库），语义不变。
-> 关联：[总体建设方案](vllm-knowledge-base-plan.md)（Phase 2 图+向量）、[验收报告](vllm-kb-acceptance-report.md)。
+> 关联：[总体建设方案](../archive/vllm-knowledge-base-plan.md)（Phase 2 图+向量）、[验收报告](../archive/vllm-kb-acceptance-report.md)。
 >
 > 背景：知识库后期将不只包含 GitHub 仓库记录，还会接入：
 > 华为对外开放的问题定位案例（PDF/Word/网页）、工程师解决问题的中间记录、
@@ -215,6 +215,11 @@ API 出口白名单清理、agent 无文件枚举指令面（可用工具仅 Bas
 
 ## 8. Adapter 设计（延续 BaseSource）
 
+> 现状注记（2026-12）：本节为当初的设计草图。适配器现已拆为 `sources/` 包并引入
+> FileSource 中间层与能力方法（pull/pull_incremental/...），接口约定以
+> [design-adapter-layer.md](design-adapter-layer.md) 与 `vllm_kb/sources/base.py`、
+> `file_base.py` 为准；下文类清单保留作历史对照。
+
 ```python
 class PdfSource(BaseSource):    type = "pdf"    # 华为接口指南等：pull=复制进 assets，canonicalize=解析+表格抽取
 class WordSource(BaseSource):   type = "word"   # 对外案例
@@ -222,11 +227,11 @@ class HtmlSource(BaseSource):   type = "html"   # 网页案例（trafilatura 正
 class ImageSource(BaseSource):  type = "image"  # 截图/拍照：pull=复制进 assets，canonicalize=签名导向 OCR
 # markdown / excel ✅ 已实现（MarkdownSource / ExcelSource：schema-free 逐行拼接入库）；
 # word / html 已实现（WordSource / HtmlSource：HtmlSource = trafilatura 正文去噪
-# + 表格/图片收割进图 + saved-from-url，见 sources.py 与 USAGE §2.6）
+# + 表格/图片收割进图 + saved-from-url，见 sources/ 包与 wiki/sources.md）
 ```
 
 每个 adapter 实现 `pull()`（原始资产落 `data/raw/{source_id}/` 或直接 `data/assets/`）+ `canonicalize()`，
-注册进 `_REGISTRY` 即可接入全链路，**不修改任何现有模块**（与 `sources.py` 接口约定完全一致）。
+注册进 `_REGISTRY` 即可接入全链路，**不修改任何现有模块**（与 `sources/` 包的接口约定一致）。
 
 ## 9. 对 Phase 2 图的影响（节点/边补充）
 

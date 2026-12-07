@@ -1,6 +1,6 @@
 """mirror 来源对账（deletion_policy=mirror，本地原始数据优先）测试。
 
-设计：docs/DESIGN-audited-git-source.md。审计驱动 git 来源：PR 合入落盘（增/改走
+设计：docs/archive/DESIGN-audited-git-source.md。审计驱动 git 来源：PR 合入落盘（增/改走
 现有 upsert），回撤 PR 删文件 → 快照对账 + 宽限 → 自动 mark_deleted（备份+四层删+
 墓碑+待实际删除审核项）；文件重新出现 → 解除墓碑自动恢复入库资格。
 """

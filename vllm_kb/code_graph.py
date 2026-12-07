@@ -262,7 +262,7 @@ class CodeGraphClient:
                 f"节点 {original}（label={label}）为属性/descriptor 节点——上游 trace_path 当前"
                 f"仅匹配函数/方法节点。建议：改 trace 宿主类或其方法（code-graph search 查"
                 f"label=Function/Method 节点）；属性节点解析依赖 gh-puller 侧适配"
-                f"（见 docs/gh-puller-integration-checklist.md 待适配项）"
+                f"（见 docs/wiki/gh-puller.md 待适配项）"
             )
         return CodeGraphToolError(
             f"函数 {original} 上游 trace 零命中。可能为属性/descriptor 节点（上游仅匹配"

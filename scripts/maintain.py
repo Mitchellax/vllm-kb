@@ -10,14 +10,15 @@
     python scripts/maintain.py deploy --skip-code-snapshots  # 跳过代码快照（省时）
     python scripts/maintain.py deploy --all-code   # vllm-ascend 代码拉**全部 tag**（默认仅 config.code.versions）
 
-    python scripts/maintain.py update              # 增量更新：增量拉取+入库+重建图
-    python scripts/maintain.py update --skip-graph # 仅增量入库，不改图（API 不便停时）
+    python scripts/maintain.py update              # 增量更新（数据段）：不停检索服务
+    python scripts/maintain.py graph               # 单独建图：停 serve_api 后在停机窗口跑
 
 前置要求：
     - config.json 已配置（默认项目根 config.json，也可 --config 指定）
     - GITHUB_TOKEN / EMBEDDING_API_KEY 等密钥已设置（环境变量）
     - 首次部署需网络（后续增量更新离线可用）
-    - **更新前请停止 serve_api**（build_graph 需要 Kùzu 单写者）
+    - deploy / graph 会重建 Kùzu 图（单写者）：运行前请停止 serve_api，
+      完成后再启动。update 全程不停服务（不碰图）。
 
 自动降级（非核心步骤失败不中断，只告警）：
     - kuzu 未装 → build_graph 跳过（告警继续，不影响 KB）
@@ -108,7 +109,7 @@ def _foreign_python_warning(repo_root: Path = REPO_ROOT, exe: str | None = None)
             same = False
         if not same:
             return (f"⚠️ 当前解释器 {exe_path} 不是仓库 venv（{venv_exe}）——各步骤都继承它，"
-                    f"依赖版本可能与验证环境不一致；建议改用 {venv_exe} 跑（见 docs/USAGE.md）")
+                    f"依赖版本可能与验证环境不一致；建议改用 {venv_exe} 跑（见 docs/operations.md）")
         return ""
     return ""
 

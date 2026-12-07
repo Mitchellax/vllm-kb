@@ -10,7 +10,7 @@
 >
 > 前置设计文档：[Phase 2 数据布局](phase2-data-model.md)（轨道 A 完成 / 轨道 B 大部分完成——
 > pdf/md/word/excel 与 OCR 框架已落地，html 与 EQUIVALENT_TO 待）、
-> [总体建设方案](vllm-knowledge-base-plan.md)。
+> [总体建设方案](../archive/vllm-knowledge-base-plan.md)。
 
 ---
 
@@ -122,7 +122,7 @@ Phase 2 图（Kùzu）                    部署：serve_api + review_ui
 - [ ] B2-B5：embedding 可用（或明确降级）、服务由管理脚本拉起、更新窗口流程可用
 - [ ] D1/D2：OCR 阈值与置信度参数经业务数据标定，写入 config
 
-## 5. TODO（暂缓）
+## 7. TODO（暂缓）
 
 - **标签流程人工成本优化**（2025 提出，暂缓）：打标与 tag_candidate 候选处理需逐条人工判断，
   成本偏高。待设计更优流程/交互后再动——候选方向：规则化自动采纳（词典近义/高频强候选
