@@ -10,7 +10,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DOCS = [ROOT / "README.md", ROOT / "docs/USAGE.md", ROOT / "skills/vllm-kb/SKILL.md"]
+DOCS = [
+    ROOT / "README.md",
+    ROOT / "docs/quickstart.md",
+    ROOT / "docs/operations.md",
+    ROOT / "skills/vllm-kb/SKILL.md",
+] + sorted((ROOT / "docs/wiki").glob("*.md"))
 
 BLOCK_RE = re.compile(r"```(?:bash|shell|sh)\n(.*?)```", re.S)
 CMD_RE = re.compile(r"^\s*(python\s+\S+.*?)\s*(?:#.*)?$")

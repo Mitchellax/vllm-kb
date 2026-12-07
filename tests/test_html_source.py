@@ -77,11 +77,11 @@ class TestPull(HtmlSourceCase):
         self.src.pull()
         self.assertEqual(self.src.pull(), 0)  # 内容未变 → 0 新增
 
-    def test_mht_gets_legacy_hint(self):
+    def test_mht_gets_empty_hint(self):
         (self.imports / "旧归档.mht").write_text("MHTML archive", encoding="utf-8")
         self.assertEqual(self.src.pull(), 0)
-        self.assertIn("旧归档.mht", self.src._legacy_hint())
-        self.assertIn("网页，仅 HTML", self.src._legacy_hint())
+        self.assertIn("旧归档.mht", self.src._empty_hint())
+        self.assertIn("网页，仅 HTML", self.src._empty_hint())
 
 
 class TestCanonicalize(HtmlSourceCase):

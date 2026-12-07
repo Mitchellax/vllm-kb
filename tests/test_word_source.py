@@ -1029,7 +1029,7 @@ class TestWordBadFiles(_WordCase):
         (self.import_dir / "旧案例.doc").write_bytes(_CFB_MAGIC + b"\x00" * 64)
         (self.import_dir / "说明.rtf").write_text("{\\rtf1}", encoding="utf-8")
         src = self._src()
-        hint = src._legacy_hint()
+        hint = src._empty_hint()
         self.assertIn("旧案例.doc", hint)
         self.assertIn("说明.rtf", hint)
         self.assertIn("另存为 .docx", hint)
@@ -1037,8 +1037,8 @@ class TestWordBadFiles(_WordCase):
         src.pull()
         self.assertEqual(src.canonicalize(), [])
 
-    def test_no_legacy_hint_when_dir_empty(self):
-        self.assertEqual(self._src()._legacy_hint(), "")
+    def test_no_empty_hint_when_dir_empty(self):
+        self.assertEqual(self._src()._empty_hint(), "")
 
     def test_cfb_docx_reports_encrypted_or_legacy(self):
         """CFB 容器伪装成 .docx（= 加密/受保护 docx，或改了扩展名的 .doc）要说明白。"""

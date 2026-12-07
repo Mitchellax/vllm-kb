@@ -12,7 +12,7 @@
     python -m vllm_kb.pipeline                # 全流程（拉取 + 再生 + 增量入库）
     python -m vllm_kb.pipeline --skip-pull    # 不拉取，只用现有原始数据
     python -m vllm_kb.pipeline --limit 100    # 本次拉取条数上限（作用于 github 来源）
-    python -m vllm_kb.pipeline --incremental  # 时间窗增量拉取社区新增（done 后仍拉）
+    python -m vllm_kb.pipeline                  # 常规拉取（单入口：水位线自动分派增量/全量）
     python -m vllm_kb.pipeline --pull-missing # 补差拉取：跳过已有（raw/checkpoint），只拉缺失
     python -m vllm_kb.pipeline --numbers 9749,9750  # REST 单条补拉指定编号（隐含 missing）
     python -m vllm_kb.pipeline --numbers 9749,9750 --force-numbers  # 强制重拉（已存在也覆盖）
@@ -32,7 +32,7 @@ from .config import AppConfig
 from .embed import EmbeddingClient
 from .ingest import ingest_docs
 from .models import KbDocument
-from .sources import BaseSource, GithubSource, build_sources
+from .sources import BaseSource, build_sources
 from .vectorstore import build_vector_store
 
 
@@ -75,8 +75,7 @@ def _attach_rel_dirs(src: BaseSource, docs: list[KbDocument]) -> None:
     print(f"[build] 来源 {src.id} ({src.type}) 目录分组 {n}/{len(docs)} 篇（来源标记全量）")
 
 
-def collect_docs(cfg: AppConfig, pull: bool, limit: int | None,
-                 incremental: bool = False) -> list[KbDocument]:
+def collect_docs(cfg: AppConfig, pull: bool, limit: int | None) -> list[KbDocument]:
     """遍历生效数据源：pull（可选）+ canonicalize，合并所有来源的文档。
 
     每个来源独立 try/except：某个来源的网络故障（如 GitHub API 返回非 JSON
@@ -96,16 +95,13 @@ def collect_docs(cfg: AppConfig, pull: bool, limit: int | None,
     for src in sources:
         try:
             if pull:
-                if isinstance(src, GithubSource):
-                    n = src.pull(max_issues=limit, incremental=incremental)
-                else:
-                    n = src.pull()
+                n = src.pull(limit=limit)
                 print(f"[build] 来源 {src.id} ({src.type}) 拉取新增 {n} 条")
             docs = src.canonicalize()
             if docs:
                 _attach_rel_dirs(src, docs)
             # mirror 来源对账（deletion_policy=mirror，本地原始数据优先，见
-            # docs/DESIGN-audited-git-source.md）：缺席→宽限→墓碑删除；复活→解除墓碑。
+            # docs/archive/DESIGN-audited-git-source.md）：缺席→宽限→墓碑删除；复活→解除墓碑。
             # keep 来源（默认）完全不经此路径。
             if str(getattr(src.cfg, "deletion_policy", "keep") or "keep") == "mirror":
                 try:
@@ -213,17 +209,24 @@ def upsert_unified_canonical(cfg: AppConfig, docs: list[KbDocument]) -> dict:
 
 
 def process_source(src: BaseSource, cfg: AppConfig, pull: bool, limit: int | None,
-                   incremental: bool = False, missing: bool = False,
+                   missing: bool = False,
                    numbers: list[int] | None = None,
-                   force_numbers: bool = False) -> dict:
-    """处理单个来源：拉取(可选) -> canonical -> 追加统一 canonical -> 增量入库。"""
+                   force_numbers: bool = False,
+                   since: str | None = None) -> dict:
+    """处理单个来源：拉取(可选) -> canonical -> 追加统一 canonical -> 增量入库。
+
+    since：增量窗口起点显式覆盖（仅 GitHub 来源生效）——水位线修复/历史补采用
+    （正常拉取不要传，避免重复翻大窗口）。
+    """
     if pull:
-        if isinstance(src, GithubSource):
-            n = src.pull(max_issues=limit, incremental=incremental,
-                         missing=missing, numbers=numbers,
-                         force_numbers=force_numbers)
+        # 拉取意图按能力方法分派（BaseSource 默认实现兜底，不再 isinstance 分支）：
+        # numbers > missing > 常规拉取（单入口：水位线自动分派增量/全量）。
+        if numbers:
+            n = src.pull_numbers(numbers, force=force_numbers, limit=limit)
+        elif missing:
+            n = src.pull_missing(limit=limit)
         else:
-            n = src.pull()
+            n = src.pull(limit=limit, since=since)
         print(f"[build] 来源 {src.id} ({src.type}) 拉取新增 {n} 条")
     docs = src.canonicalize()
     if docs:
@@ -243,9 +246,9 @@ def process_source(src: BaseSource, cfg: AppConfig, pull: bool, limit: int | Non
 
 
 def run_build(cfg: AppConfig, pull: bool = True, limit: int | None = None,
-              incremental: bool = False, missing: bool = False,
+              missing: bool = False,
               numbers: list[int] | None = None,
-              force_numbers: bool = False) -> dict:
+              force_numbers: bool = False, since: str | None = None) -> dict:
     """逐来源处理（先配置在前的来源）。全量马拉松期间，先完成的来源立即可用。
 
     **来源级隔离**（部署韧性）：任一来源失败只打印告警并**继续处理其余来源**，不中止
@@ -259,9 +262,9 @@ def run_build(cfg: AppConfig, pull: bool = True, limit: int | None = None,
              "vector_backends": set()}
     for src in build_sources(cfg):
         try:
-            stats = process_source(src, cfg, pull, limit, incremental,
+            stats = process_source(src, cfg, pull, limit,
                                    missing=missing, numbers=numbers,
-                                   force_numbers=force_numbers)
+                                   force_numbers=force_numbers, since=since)
             grand["pulled"] += stats.get("pulled", 0)
             grand["ingested_docs"] += stats.get("docs", 0)
             if stats.get("vector_backend"):
@@ -315,10 +318,14 @@ def main() -> None:
     ap.add_argument("--skip-pull", action="store_true", help="跳过拉取，用现有原始数据再生并入库")
     ap.add_argument("--limit", type=int, default=None, help="本次拉取条数上限（覆盖 github 来源配置）")
     ap.add_argument("--incremental", action="store_true",
-                    help="GitHub 增量拉取：已拉取完成（done）后仍从头拉取社区新增 issue/PR"
-                         "（时间窗口：上次增量 max createdAt 起；跳过已有，连续 3 页无新增停止）")
+                    help="（兼容别名，无行为差异）2026-12 单入口后增量即默认行为："
+                         "水位线存在走时间窗增量，缺失自动全量枚举建立水位线")
+    ap.add_argument("--since", default=None, metavar="ISO8601",
+                    help="显式覆盖增量窗口起点（如 2026-08-20T00:00:00Z）。"
+                         "用途：水位线修复/历史补采——正常拉取不要传，避免重复翻大窗口。"
+                         "窗口按 updatedAt 定义，建议比预期缺口起点再早几天以覆盖边界条目")
     ap.add_argument("--pull-missing", action="store_true",
-                    help="GitHub 补差拉取：从头枚举，跳过 raw/checkpoint 已有编号，只拉缺失"
+                    help="对账审计动词：从头枚举，跳过 raw/checkpoint 已有编号，只拉缺失"
                          "（补历史旧条目；与 --incremental 互斥）")
     ap.add_argument("--numbers", default=None, metavar="N1,N2,...",
                     help="REST 单条补拉指定编号（如 9749,9750；隐含 missing 语义，"
@@ -372,8 +379,9 @@ def main() -> None:
         print(f"[build] 全量重建完成: {stats}")
         return
     grand = run_build(cfg, pull=not args.skip_pull, limit=args.limit,
-                      incremental=args.incremental, missing=args.pull_missing,
-                      numbers=numbers, force_numbers=args.force_numbers)
+                      missing=args.pull_missing,
+                      numbers=numbers, force_numbers=args.force_numbers,
+                      since=args.since)
     print(f"[build] 本轮汇总: {grand}")
     print("[build] 提示：中途 Ctrl-C 后重跑同一命令即断点续传；逐来源处理，先完成的来源已可用。")
     _report_and_exit(grand, strict=args.strict)

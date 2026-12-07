@@ -1,6 +1,7 @@
-"""数据源抽象层测试：注册表、构建、禁用、未实现来源、旧配置折叠、标题策略。"""
+"""数据源抽象层测试：注册表、构建、禁用、未实现来源、旧配置折叠、标题策略、拉取能力契约。"""
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from vllm_kb.config import AppConfig, PROJECT_ROOT, SourceCfg
 from vllm_kb.sources import (
@@ -67,7 +68,7 @@ class TestSources(unittest.TestCase):
         class MySource(BaseSource):
             type = "custom"
 
-            def pull(self) -> int:
+            def pull(self, limit=None) -> int:
                 return 0
 
             def canonicalize(self) -> list[KbDocument]:
@@ -80,6 +81,151 @@ class TestSources(unittest.TestCase):
             from vllm_kb import sources as _s
 
             _s._REGISTRY.pop("custom")
+
+    def test_config_keys_declaration(self):
+        """配置键契约：CONFIG_KEYS 声明的键不告警；extra 里的未知键打警告（不报错）。"""
+        import tempfile
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            src = GithubSource(SourceCfg(id="gh", type="github", repo="x/y", token="t",
+                                         unknown_typo_key="1"), Path(tmp.name))
+            out = StringIO()
+            with redirect_stdout(out):
+                pass  # 告警发生在 __init__（上面已执行），此处重新构造捕获
+            src2_io = StringIO()
+            with redirect_stdout(src2_io):
+                GithubSource(SourceCfg(id="gh", type="github", repo="x/y", token="t",
+                                       unknown_typo_key="1"), Path(tmp.name))
+            self.assertIn("unknown_typo_key", src2_io.getvalue(), "未知键应告警")
+            self.assertIn("已知", src2_io.getvalue())
+            # 已知键：无告警
+            ok_io = StringIO()
+            with redirect_stdout(ok_io):
+                GithubSource(SourceCfg(id="gh", type="github", repo="x/y", token="t",
+                                       fetch_comments=True), Path(tmp.name))
+            self.assertNotIn("⚠️", ok_io.getvalue(), "声明过的键不应告警")
+            # 未声明路径键的文件型来源：CONFIG_KEYS 沿用 FileSource（只认 path）
+            md_io = StringIO()
+            with redirect_stdout(md_io):
+                MarkdownSource(SourceCfg(id="md", type="markdown",
+                                         path=str(Path(tmp.name) / "i")), Path(tmp.name))
+            self.assertNotIn("⚠️", md_io.getvalue())
+        finally:
+            tmp.cleanup()
+
+    def test_pull_capability_defaults(self):
+        """拉取能力契约：文件型/自定义来源的增量/补差/单条默认 = 全量重扫（self.pull）。
+
+        pipeline 据此按调用意图直接分派，不再 isinstance 分支；这是 2026-12 适配器
+        重构的核心契约（能力显式化）。"""
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            root = Path(tmp.name)
+            src = create_source(SourceCfg(id="md", type="markdown", path=str(root / "imp")), root)
+            calls: list = []
+            with mock.patch.object(src, "pull",
+                                   side_effect=lambda limit=None, since=None:
+                                       calls.append((limit, since)) or 7):
+                self.assertEqual(src.pull_incremental(limit=5), 7)
+                self.assertEqual(src.pull_incremental(limit=5, since="2026-01-01T00:00:00Z"), 7)
+                self.assertEqual(src.pull_missing(limit=5), 7)
+                self.assertEqual(src.pull_numbers([1, 2], force=True, limit=5), 7)
+            self.assertEqual(calls, [(5, None), (5, "2026-01-01T00:00:00Z"),
+                                     (5, None), (5, None)])  # 默认实现统一回落到 self.pull(limit, since)
+        finally:
+            tmp.cleanup()
+
+    def test_pull_accepts_since_on_all_source_types(self):
+        """回归（2026-12-07 部署事故）：pipeline 常规路径统一传 since= 给 src.pull——
+        基类契约必须接受它，否则所有来源 TypeError、maintain update 全灭。
+
+        文件型来源显式收下不使用；GitHub 来源透传给 GithubPuller。"""
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            root = Path(tmp.name)
+            md = create_source(SourceCfg(id="md", type="markdown", path=str(root / "i")), root)
+            self.assertEqual(md.pull(limit=50, since="2026-08-20T00:00:00Z"), 0)  # 目录不存在 → 0，不抛
+            img = create_source(SourceCfg(id="img", type="image"), root)
+            self.assertEqual(img.pull(limit=50, since="2026-08-20T00:00:00Z"), 0)
+        finally:
+            tmp.cleanup()
+
+    def test_process_source_passes_since_to_pull(self):
+        """回归（同上）：pipeline.process_source 的 since 透传到 src.pull（端到端契约）。"""
+        import contextlib
+        import io
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            root = Path(tmp.name)
+            seen: list[dict] = []
+
+            class RecordingSource(BaseSource):
+                type = "recording"
+
+                def pull(self, limit=None, since=None) -> int:
+                    seen.append({"limit": limit, "since": since})
+                    return 0
+
+                def canonicalize(self) -> list[KbDocument]:
+                    return []
+
+            register_source("recording", RecordingSource)
+            try:
+                from vllm_kb import pipeline
+
+                cfg = AppConfig.model_validate({
+                    "sources": [{"id": "rec", "type": "recording",
+                                 "path": str(root / "i")}],
+                    "embedding": {"provider": "echo", "dimensions": 8},
+                })
+                src = build_sources(cfg)[0]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    pipeline.process_source(src, cfg, pull=True, limit=50,
+                                            since="2026-08-20T00:00:00Z")
+            finally:
+                from vllm_kb import sources as _s
+
+                _s._REGISTRY.pop("recording")
+            self.assertEqual(seen, [{"limit": 50, "since": "2026-08-20T00:00:00Z"}])
+        finally:
+            tmp.cleanup()
+
+    def test_github_pull_capability_delegates(self):
+        """GitHub 来源的能力方法委托 GithubPuller.pull（参数透传正确）。"""
+        import tempfile
+
+        from unittest import mock
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            src = GithubSource(SourceCfg(id="gh", type="github", repo="vllm-project/vllm-ascend",
+                                         token="fake"), Path(tmp.name))
+            seen: list[dict] = []
+            with mock.patch.object(src.puller, "pull",
+                                   side_effect=lambda **kw: seen.append(
+                                       {**kw, "max_issues": src.puller.max_issues}) or 1):
+                src.pull(limit=10)
+                src.pull_incremental(limit=20, since="2026-08-20T00:00:00Z")
+                src.pull_missing(limit=30)
+                src.pull_numbers([20115], force=True, limit=40)
+            self.assertEqual(seen[0], {"since": None, "max_issues": 10})
+            self.assertEqual(seen[1], {"since": "2026-08-20T00:00:00Z",
+                                       "max_issues": 20})
+            self.assertEqual(seen[2], {"missing": True, "max_issues": 30})
+            self.assertEqual(seen[3], {"numbers": [20115], "force_numbers": True,
+                                       "max_issues": 40})
+        finally:
+            tmp.cleanup()
+
 
     def test_unimplemented_source_raises_not_implemented(self):
         # markdown/pdf/excel 已实现；导入目录不存在时返回 0/空（schema-free，不抛错）

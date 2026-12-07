@@ -9,8 +9,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import vllm_kb.sources as S
-from vllm_kb.sources import _sha256, save_sha_cache
+import vllm_kb.sources.common as S  # 缓存的全局状态与 _sha_cache_file 定义处（2026-12 拆包后）
+from vllm_kb.sources import _sha256, save_sha_cache  # noqa: F401  （公共入口不变）
 
 
 def _write(p: Path, data: bytes) -> None:

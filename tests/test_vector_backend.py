@@ -201,7 +201,7 @@ class TestBackendReachesBuildSummary(unittest.TestCase):
                                         return_value={"docs": 1}):
                             with contextlib.redirect_stdout(io.StringIO()):
                                 stats = pipeline.process_source(src, cfg, pull=False,
-                                                                limit=None, incremental=False)
+                                                                limit=None)
             self.assertEqual(stats["vector_backend"], "python")
 
     def test_run_build_collects_backends(self):
