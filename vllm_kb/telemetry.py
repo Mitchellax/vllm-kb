@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 
 # 记录行为的端点（辅助端点 /health /stats 不记）
-_TRACKED_PREFIXES = ("/search", "/signature-search", "/title", "/doc/", "/code/search", "/code/diff")
+_TRACKED_PREFIXES = ("/search", "/reference", "/signature-search", "/title", "/doc/", "/code/search", "/code/diff")
 # 会话回退：ip + 时间窗聚类窗口（秒）
 _SESSION_FALLBACK_WINDOW = 1800  # 30min
 
@@ -92,7 +92,7 @@ def _extract_request_info(request, body: Optional[bytes]) -> dict:
     method = request.method
     info: dict = {"endpoint": path, "method": method}
 
-    # POST 请求体（search/signature/code-search）
+    # POST 请求体（search/reference/signature/code-search）
     if body and method == "POST":
         try:
             payload = json.loads(body)
@@ -102,6 +102,13 @@ def _extract_request_info(request, body: Optional[bytes]) -> dict:
             info["query_text"] = payload.get("query", "")
             info["component"] = payload.get("component", "")
             info["target_version"] = payload.get("target_version") or payload.get("version") or ""
+            # 检索分道（case|reference）：反馈推断按 lane 分组的前提
+            info["lane"] = (payload.get("lane") or "case").strip().lower()
+        elif path == "/reference":
+            info["query_text"] = payload.get("query", "")
+            info["component"] = payload.get("component", "")
+            info["target_version"] = payload.get("target_version") or payload.get("version") or ""
+            info["lane"] = "reference"
         elif path == "/signature-search":
             info["query_text"] = payload.get("text", "")
             info["component"] = payload.get("component", "")
@@ -212,16 +219,19 @@ class TelemetryStore:
                     component   TEXT,
                     target_version TEXT,
                     repo        TEXT,
-                    probe       INTEGER DEFAULT 0
+                    probe       INTEGER DEFAULT 0,
+                    lane        TEXT DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_session_ts ON query_events(session_id, ts);
                 CREATE INDEX IF NOT EXISTS idx_signature_hash ON query_events(signature_hash);
                 CREATE INDEX IF NOT EXISTS idx_query_normalized ON query_events(query_normalized);
             """)
-            # 旧库迁移：probe 列缺失则补（CREATE TABLE IF NOT EXISTS 不改已有表）
+            # 旧库迁移：probe/lane 列缺失则补（CREATE TABLE IF NOT EXISTS 不改已有表）
             cols = {r[1] for r in c.execute("PRAGMA table_info(query_events)").fetchall()}
             if "probe" not in cols:
                 c.execute("ALTER TABLE query_events ADD COLUMN probe INTEGER DEFAULT 0")
+            if "lane" not in cols:
+                c.execute("ALTER TABLE query_events ADD COLUMN lane TEXT DEFAULT ''")
 
     def record(self, **fields) -> None:
         """写一条行为事件（中间件调用）。"""
@@ -229,7 +239,7 @@ class TelemetryStore:
                 "query_hash", "query_normalized", "signature_hash",
                 "signature_entities", "signature_text",
                 "result_doc_ids", "result_count", "component",
-                "target_version", "repo", "probe")
+                "target_version", "repo", "probe", "lane")
         vals = [fields.get(c) for c in cols]
         placeholders = ",".join("?" * len(cols))
         with self._conn() as c:
@@ -242,12 +252,13 @@ class TelemetryStore:
 
 
 def make_middleware(app, cfg: "AppConfig"):
-    """挂 logging middleware 到 FastAPI app（仅 feedback_enabled 时生效）。
+    """挂 logging middleware 到 FastAPI app。
 
-    在路由注册后调用；记请求 + 响应摘要到 telemetry.sqlite3。
+    采集与消费分离（分道设计的 shadow 路径）：telemetry_enabled（只采集）或
+    feedback_enabled（采集 + w_hist 消费）任一为 True 即挂载；两者都 False 零开销。
     """
-    if not cfg.confidence.feedback_enabled:
-        return app  # 未启用：不挂中间件，零开销
+    if not (cfg.confidence.feedback_enabled or cfg.confidence.telemetry_enabled):
+        return app
 
     store = TelemetryStore(cfg.resolve(cfg.confidence.telemetry_path))
 
@@ -302,6 +313,7 @@ def make_middleware(app, cfg: "AppConfig"):
                 target_version=req_info.get("target_version", ""),
                 repo=req_info.get("repo", ""),
                 probe=classify_probe(request, req_info),
+                lane=req_info.get("lane", ""),
             )
         except Exception as e:
             # 遥测失败不影响检索（宁可丢遥测不丢查询）

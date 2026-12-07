@@ -175,6 +175,14 @@ def fmt_ocr(data: dict) -> str:
 
 def fmt_search(data: dict) -> str:
     lines = []
+    lane = data.get("lane") or ""
+    if lane:
+        label = {"case": "案例 lane（issue/PR/讨论）",
+                 "reference": "参考 lane（内网手册/命令参考）"}.get(lane, lane)
+        lines.append(f"lane: {label}")
+    fa = data.get("filters_applied")
+    if fa:
+        lines.append("过滤: " + ", ".join(f"{k}={v}" for k, v in fa.items()))
     ctx = data.get("context") or {}
     if ctx.get("component"):
         comps = ctx.get("companions") or {}
@@ -197,6 +205,24 @@ def fmt_search(data: dict) -> str:
         ver_txt = f"  验证={ver}" if ver else ""
         lines.append(f"    {r['url']}  status={r['status']}{ver_txt}")
         lines.append(f"    ...{r['snippet'][:180]}...")
+    # 互串分组：另一道的少量高相似命中，独立展示不占主列表席位
+    rel_ref = data.get("related_references") or []
+    rel_case = data.get("related_cases") or []
+    if rel_ref:
+        lines.append("----- 相关参考（reference lane 互串）-----")
+        for i, r in enumerate(rel_ref, 1):
+            dev = ",".join(r.get("devices") or []) or "-"
+            sec_txt = f"  章节: {r['section']}" if r.get("section") else ""
+            lines.append(f"  [{i}] sim={r['similarity']:.3f}  {r['title']}{sec_txt}  机型={dev}")
+            lines.append(f"      {r['doc_id']}  {r['url']}")
+            lines.append(f"      ...{r['snippet'][:140]}...")
+    if rel_case:
+        lines.append("----- 相关案例（case lane 互串）-----")
+        for i, r in enumerate(rel_case, 1):
+            tag = "已解决" if r["resolved"] else "未解决"
+            lines.append(f"  [{i}] sim={r['similarity']:.3f} [{tag}] {r['title']}")
+            lines.append(f"      {r['doc_id']}  {r['url']}")
+            lines.append(f"      ...{r['snippet'][:140]}...")
     return "\n".join(lines)
 
 
@@ -704,6 +730,22 @@ def main() -> None:
     p.add_argument("--top", type=int, default=None)
     p.add_argument("--tag", action="append", default=None, metavar="TAG",
                    help="按文档标签过滤（可多次，全部包含才保留，如 --tag HCCL --tag 超时排查）")
+    p.add_argument("--lane", default=None, choices=["case", "reference"],
+                   help="检索分道（默认 case=案例；reference=内网手册/命令参考——"
+                        "也可直接用 reference 子命令，过滤更全）")
+
+    p = sub.add_parser("reference", help="参考文档检索：内网手册/命令参考/错误码表"
+                                        "（机型/标签/来源类型过滤，独立于案例 lane）")
+    p.add_argument("query", help="检索词（命令名/错误码/主题词，可带机型）")
+    p.add_argument("--device", default=None, metavar="DEVICE",
+                   help="机型过滤（经设备词表别名归一，如 '800I A2'）")
+    p.add_argument("--tag", default=None, metavar="TAG",
+                   help="作用标签过滤（如 命令参考/错误码表/超时排查）")
+    p.add_argument("--kind", default=None, metavar="SOURCE_TYPE",
+                   help="来源类型精确过滤（doc_pdf/doc_excel/doc_word/doc_markdown/doc_html）")
+    p.add_argument("--component", default=None, help="打分上下文的组件（不作结果过滤）")
+    p.add_argument("--version", default=None, help="组件版本")
+    p.add_argument("--top", type=int, default=None)
 
     p = sub.add_parser("signature", help="签名精确检索：从原始报错提取签名并精确匹配")
     p.add_argument("text", help="原始报错文本/日志片段")
@@ -866,9 +908,25 @@ def main() -> None:
             payload["component"] = args.component
         if args.comp_version:
             payload["version"] = args.comp_version
+        if args.lane:
+            payload["lane"] = args.lane
         if args.tag:
             payload["filters"] = {"tags": list(dict.fromkeys(args.tag))}
         data = _post(base, "/search", payload)
+        print(fmt_search(data))
+    elif args.cmd == "reference":
+        payload = {"query": args.query, "top_k": args.top}
+        if args.device:
+            payload["device"] = args.device
+        if args.tag:
+            payload["tag"] = args.tag
+        if args.kind:
+            payload["kind"] = args.kind
+        if args.component:
+            payload["component"] = args.component
+        if args.version:
+            payload["version"] = args.version
+        data = _post(base, "/reference", payload)
         print(fmt_search(data))
     elif args.cmd == "signature":
         payload = {"text": args.text, "top_k": args.top}

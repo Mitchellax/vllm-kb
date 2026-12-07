@@ -58,8 +58,10 @@ class TestKindTable(unittest.TestCase):
             with self.subTest(kind=k.source_type):
                 self.assertIn(k.default_verification, VERIFICATION_LEVELS)
 
-    def test_pdf_is_expert_others_unverified(self):
-        self.assertEqual(dk.BY_TYPE["doc_pdf"].default_verification, "expert")
+    def test_pdf_defaults_unverified(self):
+        """2026-12 检索分道评审：doc_pdf 不再默认 expert——"格式权威"由 confidence
+        的官方文档基线承担，expert 回归人工认证本义（审核台补标后才提升）。"""
+        self.assertEqual(dk.BY_TYPE["doc_pdf"].default_verification, "unverified")
         for st in ("doc_markdown", "doc_word", "doc_excel", "doc_html"):
             self.assertEqual(dk.BY_TYPE[st].default_verification, "unverified")
 

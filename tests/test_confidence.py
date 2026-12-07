@@ -113,16 +113,22 @@ class TestReliability(unittest.TestCase):
         self.assertEqual(reliability_score("github_issue", "open", None, kind="fix"), base)
 
     def test_verification_factor_lifts_reliability(self):
-        """验证状态因子（维度 B）：expert/tested/unverified 作为可靠度下限提升。"""
-        # 官方手册：status=open → 0.4，但 verification=expert → 0.95
+        """验证状态因子（维度 B）：expert/tested/unverified 作为可靠度下限提升。
+
+        2026-12 检索分道评审：doc_* 纳入官方文档基线（0.85）——此前 doc_pdf 落
+        else 分支拿 0.4，手册的"权威分"完全靠默认 expert 冒充，md/word/html 手册
+        （默认 unverified）只有 0.5。基线归位后 verification 回归"人工认证提升"。"""
+        # doc_* 基线 0.85（官方文档）；expert 认证 → max(0.85, 0.95) = 0.95
         self.assertEqual(
             reliability_score("doc_pdf", "open", None, verification="expert"), 0.95)
-        # tested → 0.85
+        self.assertEqual(
+            reliability_score("doc_markdown", "open", None), 0.85)
+        # tested 0.85 → max(0.85, 0.85) = 0.85（不拉高）
         self.assertEqual(
             reliability_score("doc_pdf", "open", None, verification="tested"), 0.85)
-        # unverified → 0.5（小幅保底，不覆盖已有规则分）
+        # unverified 0.5 → max(0.85, 0.5) = 0.85（保底语义只提升不降权）
         self.assertEqual(
-            reliability_score("doc_pdf", "open", None, verification="unverified"), 0.5)
+            reliability_score("doc_pdf", "open", None, verification="unverified"), 0.85)
         # 已有高分不被拉低：merged_fix 0.9 + expert 0.95 → max=0.95
         self.assertEqual(
             reliability_score("github_pr", "merged", None, verification="expert"), 0.95)
@@ -130,8 +136,8 @@ class TestReliability(unittest.TestCase):
         self.assertEqual(
             reliability_score("github_issue", "closed", "2024-01-01T00:00:00Z",
                               verification="tested"), 0.85)
-        # 无 verification → 规则分不变
-        self.assertEqual(reliability_score("doc_pdf", "open", None), 0.4)
+        # 无 verification → 基线 0.85（doc_* 官方文档分支）
+        self.assertEqual(reliability_score("doc_pdf", "open", None), 0.85)
         # compute_confidence 透传 verification 到 breakdown
         from vllm_kb.confidence import compute_confidence
         b = compute_confidence(None, None, "open", "doc_pdf", None, None, None,

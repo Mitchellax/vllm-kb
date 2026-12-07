@@ -358,14 +358,54 @@ def save_gaps(gaps: list[dict], telemetry_path: Path) -> None:
         conn.close()
 
 
+def build_doc_query_stats(events: list[dict], telemetry_path: Path) -> int:
+    """按 doc 聚合查询命中次数 → telemetry 库 doc_query_stats 表。
+
+    消费方：审核队列影响排序（"被查得最多的未验证文档"优先，见
+    docs/analysis/design-review-console-v2.md §4.3）。只统计结果命中（不含
+    doc 拉取——doc 读取不计入，避免探索性批量读取放大计数）。全量重算（幂等）。
+    返回 doc 数。
+    """
+    import collections
+
+    hits: collections.Counter = collections.Counter()
+    last_hit: dict[str, str] = {}
+    for e in events:
+        ts = str(e.get("ts") or "")
+        for doc_id in _result_doc_ids(e):
+            hits[doc_id] += 1
+            if doc_id not in last_hit or ts > last_hit[doc_id]:
+                last_hit[doc_id] = ts
+    conn = sqlite3.connect(str(telemetry_path))
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS doc_query_stats (
+                doc_id TEXT PRIMARY KEY,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                miss_count INTEGER NOT NULL DEFAULT 0,
+                last_hit TEXT
+            )
+        """)
+        conn.execute("DELETE FROM doc_query_stats")
+        for doc_id, n in hits.items():
+            conn.execute(
+                "INSERT OR REPLACE INTO doc_query_stats (doc_id, hit_count, miss_count, last_hit) "
+                "VALUES (?,?,0,?)", (doc_id, n, last_hit.get(doc_id, "")))
+        conn.commit()
+    finally:
+        conn.close()
+    return len(hits)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="离线推断：行为序列 → 三态反馈 → 后验更新 + 缺口判决")
     ap.add_argument("--config", default=None)
     args = ap.parse_args()
 
     cfg = AppConfig.load(args.config, require_keys=False)
-    if not cfg.confidence.feedback_enabled:
-        print("[feedback] confidence.feedback_enabled=False，无遥测数据。改配置后重启 serve_api 积累数据。")
+    if not (cfg.confidence.feedback_enabled or cfg.confidence.telemetry_enabled):
+        print("[feedback] confidence.feedback_enabled 与 telemetry_enabled 均为 False，无遥测数据。"
+              "shadow 模式：telemetry_enabled=true 先积累数据（不影响打分）。")
         return
 
     telemetry_path = cfg.resolve(cfg.confidence.telemetry_path)
@@ -374,11 +414,15 @@ def main() -> None:
     # 1. 加载遥测事件
     events = _load_events(telemetry_path)
     if not events:
-        print("[feedback] 无遥测事件（serve_api 需启用 feedback_enabled 积累数据）")
+        print("[feedback] 无遥测事件（serve_api 需启用 telemetry_enabled/feedback_enabled 积累数据）")
         return
     print(f"[feedback] 加载 {len(events)} 条遥测事件")
 
-    # 2. 行为推断
+    # 2. doc 查询统计（审核队列影响排序的数据源，与反馈推断独立、始终构建）
+    n_docs = build_doc_query_stats(events, telemetry_path)
+    print(f"[feedback] doc_query_stats：{n_docs} 个 doc → {telemetry_path}")
+
+    # 3. 行为推断
     evidence = infer_feedback(events, cfg)
     print(f"[feedback] 推断出 {len(evidence)} 条三态证据")
     by_state = defaultdict(int)
@@ -387,21 +431,23 @@ def main() -> None:
     for state, n in by_state.items():
         print(f"  {state}: {n}")
 
-    # 3. 后验更新
+    # 4. 后验更新（shadow 模式下照常落盘，但 serve 侧 feedback_enabled=false 时
+    #    w_hist 中性不消费——文件对排序无影响，可放心用于开闸前对比）
     from vllm_kb.feedback_model import load_feedback_table
     existing = load_feedback_table(feedback_path)
     table = update_posteriors(evidence, existing, cfg)
     save_feedback_table(feedback_path, table)
-    print(f"[feedback] 后验表更新：{len(table)} 个 doc → {feedback_path}")
+    mode = "消费" if cfg.confidence.feedback_enabled else "shadow（不消费）"
+    print(f"[feedback] 后验表更新：{len(table)} 个 doc → {feedback_path}（{mode}）")
 
-    # 4. 缺口判决
+    # 5. 缺口判决
     gaps = detect_gaps(events, cfg)
     save_gaps(gaps, telemetry_path)
     print(f"[feedback] 知识缺口：{len(gaps)} 个 → {telemetry_path}/knowledge_gaps")
     for g in gaps[:10]:
         print(f"  [{g['gap_type']}] {g['signature_text'][:60]}  (sessions={g['session_count']})")
 
-    print("[feedback] 完成。重启 serve_api 后 w_hist 生效。")
+    print("[feedback] 完成。feedback_enabled=true 时重启 serve_api 后 w_hist 生效。")
 
 
 if __name__ == "__main__":

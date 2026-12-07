@@ -19,7 +19,7 @@ SQLite 只读打开、向量库写操作抛错——即使收到"修改/删除/�
 
 服务端地址（存算分离：数据在服务端，本地只发 HTTP 请求）：
 命令行 `--base` > 环境变量 `VLLM_KB_BASE` > 默认 `http://127.0.0.1:8000`。
-远程部署由用户负责（见仓库 docs/USAGE.md）；本地只需本 skill 目录（SKILL.md + client.py）。
+远程部署由用户负责（部署见仓库 docs/quickstart.md 与 docs/operations.md）；本地只需本 skill 目录（SKILL.md + client.py）。
 
 **探索/验证请求约定（`--probe`）**：验证安装是否正常、复现本文档示例命令、试探性测试查询时，
 命令必须加 `--probe`（或环境变量 `VLLM_KB_PROBE=1`）——这些请求会打上探索标记，服务端
@@ -57,6 +57,8 @@ python client.py search "Atlas 300I Duo 卡片温度过高告警如何处理"  #
      你的部署版本？报错原文或日志片段？什么时机发生？"）——探路让问题有具体选项，
      用户回答成本更低；**禁止连环追问**；
   3. 按回答定向查
+- **查资料型问题**（"某机型支持哪些命令 / 错误码含义 / 手册里怎么配"）→
+  `reference`（机型/标签过滤），不用 search 混查
 - 问与查可并行：等待回复期间最多 1 次 `tags`/`context` 能力发现（轻量）
 
 **探索纪律（明确避免）**：
@@ -79,6 +81,23 @@ python client.py search "CUDA illegal memory access" --version 0.26.0 --top 5
 python client.py search "HCCL 超时" --tag 命令参考
 python client.py search "查询NPU" --tag npu-smi --tag 命令参考
 ```
+
+search 默认走**案例 lane**（issue/PR/讨论），内网手册类参考文档不会挤占结果——
+高相似的参考文档以"相关参考"独立分组附在尾部。手动指定分道：`--lane reference`。
+
+### 1b) 参考文档检索 `reference` —— 机型命令/规格/手册定义查询
+
+用户问"某机型支持哪些命令 / 某错误码在手册哪里定义 / 某命令怎么配"这类
+**查资料**问题（而非"怎么修"）时，用 `reference` 独立检索内网手册：
+
+```bash
+python client.py reference "npu-smi info" --device "800I A2"      # 机型过滤（设备词表别名归一）
+python client.py reference "HCCL 错误码" --tag 错误码表            # 作用标签过滤
+python client.py reference "超时参数" --kind doc_excel             # 来源类型过滤（doc_pdf/doc_excel/...）
+```
+
+结果尾部附"相关案例"（互串）。与 search 的分工：修故障 → search/signature；
+查规格/命令/手册 → reference。
 
 ### 2) 签名精确检索 `signature` —— "原始报错/日志"式查询
 

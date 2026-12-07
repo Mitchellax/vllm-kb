@@ -25,6 +25,26 @@ class SearchRequest(BaseModel):
     version: Optional[str] = None
     top_k: Optional[int] = None
     filters: dict[str, Any] = Field(default_factory=dict)
+    # 检索分道：case（默认，故障案例）/ reference（内网手册等参考文档）。
+    # 空串 = case。另一道的少量高相似命中以 related_* 独立分组返回（互串不占席位）。
+    lane: str = ""
+
+
+class ReferenceRequest(BaseModel):
+    """参考 lane 检索（/reference）：内网手册/命令参考/错误码表等 doc_* 文档。
+
+    device 经设备词表别名归一（如 "800I A2"→A2）；tag 按 purpose 标签过滤
+    （命令参考/错误码表…）；kind 按 source_type 精确过滤（doc_pdf/doc_excel/…）。
+    """
+
+    query: str
+    device: Optional[str] = None
+    tag: Optional[str] = None
+    kind: Optional[str] = None
+    component: Optional[str] = None
+    version: Optional[str] = None
+    target_version: Optional[str] = None
+    top_k: Optional[int] = None
 
 
 class SignatureRequest(BaseModel):
@@ -44,57 +64,97 @@ def register(app, ctx) -> None:
     cfg = ctx.cfg
     _out = ctx.out
 
+    def _result_json(r):
+        """SearchResult → 响应 dict（/search 与 /reference 共用，防两处漂移）。"""
+        return {
+            "doc_id": r.doc_id,
+            "title": _out(r.title),
+            "url": r.url,
+            "component": r.component,
+            "resolved": r.resolved,
+            "section": r.meta.get("section", ""),  # PDF 手册等：所属章节标题
+            "kind": r.meta.get("kind", ""),
+            "status": r.meta.get("status", ""),
+            "verification": r.meta.get("verification", ""),
+            "devices": r.meta.get("devices", []),  # 参考文档的机型列表（设备词表归一）
+            "tags": r.meta.get("tags", []),  # 文档最终标签（两级分类）
+            "version_ref": r.version_ref,
+            # version_span 不再输出：min 是"知识产生时版本"（易被误读为修复版本），
+            # max 上界查询期现算仅用于 w_ver 打分（search._derive_span_max），
+            # 落地版本以 graph chain 的 MERGED_IN release 为准
+            "similarity": r.similarity,
+            "final": r.final,
+            "confidence": {
+                "score": r.confidence.score,
+                "w_time": r.confidence.time_weight,
+                "w_ver": r.confidence.version_weight,
+                "w_rel": r.confidence.reliability,
+                "target_version": r.confidence.target_version,
+                "verification": r.confidence.extras.get("verification", ""),
+                "w_hist": r.confidence.w_hist,
+                "n_eff": r.confidence.n_eff,
+                "history_flag": r.confidence.history_flag,
+                "sigma": r.confidence.sigma,
+            },
+            "snippet": _out(r.text[:500]),
+        }
+
     @app.post("/search")
     def search(req: SearchRequest):
         filters = dict(req.filters or {})
         # component 参数同时作为结果过滤（组件查询的 companion 展开 + 过滤）
         if req.component and "component" not in filters:
             filters["component"] = req.component
-        results = engine.search(
+        lane = (req.lane or "case").strip().lower()
+        main, related, lane_used = engine.search_layered(
             query=req.query,
             target_version=req.target_version,
             component=req.component,
             version=req.version,
             top_k=req.top_k,
             filters=filters or None,
+            lane=lane,
+        )
+        # 互串分组：case 附"相关参考"，reference 附"相关案例"——独立字段不占 results 席位
+        return {
+            "lane": lane_used,
+            "context": engine.last_context,
+            "results": [_result_json(r) for r in main],
+            "related_references": ([_result_json(r) for r in related]
+                                   if lane_used == "case" else []),
+            "related_cases": ([_result_json(r) for r in related]
+                              if lane_used == "reference" else []),
+            "degraded": engine._embed_error or None,  # embedding 不可用时降级为全文检索的提示
+        }
+
+    @app.post("/reference")
+    def reference(req: ReferenceRequest):
+        """参考 lane 检索：机型命令参考、错误码表、手册定义（内网文档的结构化入口）。"""
+        filters: dict[str, Any] = {}
+        if req.kind:
+            filters["source_type"] = req.kind
+        if req.tag:
+            filters["tags"] = [req.tag]
+        if req.device:
+            filters["device"] = req.device
+        # 注意：component 只作打分上下文（w_ver/配套展开），不作结果过滤——
+        # doc_* 手册的 component 常为空，过滤会误杀全部结果。
+        main, related, lane_used = engine.search_layered(
+            query=req.query,
+            target_version=req.target_version,
+            component=req.component,
+            version=req.version,
+            top_k=req.top_k,
+            filters=filters or None,
+            lane="reference",
         )
         return {
+            "lane": lane_used,
+            "filters_applied": {k: v for k, v in filters.items() if v},
             "context": engine.last_context,
-            "results": [
-                {
-                    "doc_id": r.doc_id,
-                    "title": _out(r.title),
-                    "url": r.url,
-                    "component": r.component,
-                    "resolved": r.resolved,
-                    "section": r.meta.get("section", ""),  # PDF 手册等：所属章节标题
-                    "kind": r.meta.get("kind", ""),
-                    "status": r.meta.get("status", ""),
-                    "verification": r.meta.get("verification", ""),
-                    "tags": r.meta.get("tags", []),  # 文档最终标签（两级分类）
-                    "version_ref": r.version_ref,
-                    # version_span 不再输出：min 是"知识产生时版本"（易被误读为修复版本），
-                    # max 上界查询期现算仅用于 w_ver 打分（search._derive_span_max），
-                    # 落地版本以 graph chain 的 MERGED_IN release 为准
-                    "similarity": r.similarity,
-                    "final": r.final,
-                    "confidence": {
-                        "score": r.confidence.score,
-                        "w_time": r.confidence.time_weight,
-                        "w_ver": r.confidence.version_weight,
-                        "w_rel": r.confidence.reliability,
-                        "target_version": r.confidence.target_version,
-                        "verification": r.confidence.extras.get("verification", ""),
-                        "w_hist": r.confidence.w_hist,
-                        "n_eff": r.confidence.n_eff,
-                        "history_flag": r.confidence.history_flag,
-                        "sigma": r.confidence.sigma,
-                    },
-                    "snippet": _out(r.text[:500]),
-                }
-                for r in results
-            ],
-            "degraded": engine._embed_error or None,  # embedding 不可用时降级为全文检索的提示
+            "results": [_result_json(r) for r in main],
+            "related_cases": [_result_json(r) for r in related],
+            "degraded": engine._embed_error or None,
         }
 
     @app.get("/doc/{source_id}")

@@ -21,11 +21,11 @@ from typing import Any
 
 from .chunking import chunk_doc
 from .confidence import reliability_score
-from .config import AppConfig
+from .config import AppConfig, lane_for_source_type
 from .embed import EmbeddingClient
 from .fts_tokenizer import register_words, tokenize_text
 from .models import KbDocument
-from .tagging import TagRegistry, merge_final
+from .tagging import DeviceGlossary, TagRegistry, merge_final
 from .vectorstore import BaseVectorStore, VectorItem
 
 _SCHEMA = """
@@ -196,10 +196,16 @@ def _window_rate(
     return processed / elapsed if elapsed > 0 else 0.0
 
 
-def chunk_meta(doc: KbDocument, reliability: float, tags: Optional[list[str]] = None) -> dict[str, Any]:
+def chunk_meta(doc: KbDocument, reliability: float, tags: Optional[list[str]] = None,
+               devices: Optional[list[str]] = None) -> dict[str, Any]:
     return {
         "doc_id": doc.source_id,
         "source_type": doc.source_type,
+        # lane：检索分道（case=案例 / reference=参考文档），召回侧下推过滤用；
+        # 派生规则唯一（config.lane_for_source_type），查询端兜底还会再派生一次
+        "lane": lane_for_source_type(doc.source_type),
+        # devices：doc_* 文档的机型列表（设备词表归一，参考 lane 结构化过滤用）
+        "devices": list(devices or []),
         "url": doc.url,
         "title": doc.title,
         "created_at": doc.created_at,
@@ -214,6 +220,15 @@ def chunk_meta(doc: KbDocument, reliability: float, tags: Optional[list[str]] = 
         "kind": doc.extra.get("kind", ""),
         "reliability": reliability,
     }
+
+
+def doc_devices(doc: KbDocument, glossary: DeviceGlossary) -> list[str]:
+    """doc_* 文档的机型列表：标题 + labels 经设备词表别名命中（长别名优先）。
+    社区来源不做机型提取（issue 标题里的机型词噪声大，参考手册才是机型轴）。"""
+    if not str(doc.source_type or "").startswith("doc_"):
+        return []
+    text = " ".join([doc.title or "", " ".join(doc.labels or [])])
+    return [e.name for e in glossary.match(text)]
 
 
 def _upsert_docs_row(conn: sqlite3.Connection, doc: KbDocument, rel: float,
@@ -284,6 +299,8 @@ def ingest_docs(
     conn = _connect(sqlite_path)
     # 标签词典词注册进 jieba（复合标签如"超时排查"不被拆散；jieba 未装时无副作用）
     register_words([e.name for e in TagRegistry.load(cfg).entries])
+    # 设备词表（doc_* 文档的机型提取，参考 lane 结构化过滤用）
+    glossary = DeviceGlossary.load(cfg)
     # 人工标签覆盖层（doc_tags：excluded/manual）——最终标签 = (auto − excluded) ∪ manual
     from .review import (
         effective_overlay,
@@ -354,8 +371,8 @@ def ingest_docs(
             pending_deletes.append(doc.source_id)
             conn.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc.source_id,))
             conn.execute("DELETE FROM chunks_meta WHERE doc_id = ?", (doc.source_id,))
-            # 写向量（攒批）：chunk meta 带 section（所属章节标题）+ tags（最终标签）
-            base_meta = chunk_meta(doc, rel, tags=final_tags)
+            # 写向量（攒批）：chunk meta 带 section（所属章节标题）+ tags（最终标签）+ lane/devices
+            base_meta = chunk_meta(doc, rel, tags=final_tags, devices=doc_devices(doc, glossary))
             items = []
             for c, v in zip(chunks, doc_vecs):
                 m = dict(base_meta)
@@ -434,7 +451,9 @@ def ingest_docs(
                     final_tags = merge_final(doc.tags or [], ov.get("excluded", []),
                                              ov.get("manual", []))
                     _upsert_docs_row(conn, doc, rel, eh, mh, tags=final_tags)
-                    vector_store.update_doc_meta(doc.source_id, chunk_meta(doc, rel, tags=final_tags))
+                    vector_store.update_doc_meta(
+                        doc.source_id,
+                        chunk_meta(doc, rel, tags=final_tags, devices=doc_devices(doc, glossary)))
                     upsert_auto_snapshot_conn(conn, doc.source_id, doc.tags or [])
                     stats["meta_refresh"] += 1
                     continue

@@ -113,6 +113,70 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(ensure_url_scheme("http://x"), "http://x")
         self.assertEqual(ensure_url_scheme("https://x/v1"), "https://x/v1")
 
+    def test_env_overrides(self):
+        """部署期环境变量覆盖：显式设置才生效，config.json 仍是默认事实源。"""
+        import os
+
+        overrides = {
+            "VLLM_KB_EMBEDDING_BASE_URL": "http://vllm-embedding:8200/v1",
+            "VLLM_KB_OCR_API_BASE": "http://vlm-ocr:8201/v1",
+            "VLLM_KB_OCR_API_MODE": "openai",
+            "VLLM_KB_OCR_API_MODEL": "PaddlePaddle/PaddleOCR-VL",
+            "VLLM_KB_OCR_PP_BASE": "http://ppocr:8100",
+        }
+        saved = {k: os.environ.get(k) for k in overrides}
+        for k, v in overrides.items():
+            os.environ[k] = v
+        try:
+            data = {
+                "embedding": {"provider": "openai_compatible",
+                              "base_url": "http://fallback:9/v1", "api_key": "x"},
+                "sources": [{"id": "img", "type": "image", "ocr_provider": "api",
+                             "ocr_api_base": "http://fallback:8/v1",
+                             "ocr_pp_base": "http://pp-fallback:7"}],
+            }
+            cfg = AppConfig.model_validate(data)
+            cfg._apply_env_overrides()
+            self.assertEqual(cfg.embedding.base_url, "http://vllm-embedding:8200/v1")
+            img = [s for s in cfg.effective_sources() if s.type == "image"][0]
+            self.assertEqual(img.get("ocr_api_base"), "http://vlm-ocr:8201/v1")
+            self.assertEqual(img.get("ocr_api_mode"), "openai")
+            self.assertEqual(img.get("ocr_api_model"), "PaddlePaddle/PaddleOCR-VL")
+            self.assertEqual(img.get("ocr_pp_base"), "http://ppocr:8100")
+
+            # 环境变量未设置时完全不动 config（新增 ocr_api_model 也落进 extra）
+            for k in overrides:
+                os.environ.pop(k, None)
+            cfg2 = AppConfig.model_validate(data)
+            cfg2._apply_env_overrides()
+            self.assertEqual(cfg2.embedding.base_url, "http://fallback:9/v1")
+            img2 = [s for s in cfg2.effective_sources() if s.type == "image"][0]
+            self.assertEqual(img2.get("ocr_api_base"), "http://fallback:8/v1")
+            self.assertEqual(img2.get("ocr_pp_base"), "http://pp-fallback:7")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_env_overrides_without_image_source(self):
+        """无 image 源时 OCR 覆盖静默跳过（不报错）；embedding 覆盖仍生效。"""
+        import os
+
+        os.environ["VLLM_KB_EMBEDDING_BASE_URL"] = "http://emb:1/v1"
+        os.environ["VLLM_KB_OCR_API_BASE"] = "http://ocr:2"
+        try:
+            cfg = AppConfig.model_validate({
+                "embedding": {"provider": "echo"}, "sources": [],
+            })
+            cfg._apply_env_overrides()  # 不应抛错
+            self.assertEqual(cfg.embedding.base_url, "http://emb:1/v1")
+        finally:
+            os.environ.pop("VLLM_KB_EMBEDDING_BASE_URL", None)
+            os.environ.pop("VLLM_KB_OCR_API_BASE", None)
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,7 +75,7 @@ class SourceCfg(BaseModel):
     # keep（默认）= 现有增量语义：发现层只增改不删，文件消失=静默偏离+stray 告警；
     # mirror = 本地原始数据优先（审计驱动可信路径）：快照对账，连续 2 次构建缺席 →
     # 自动 mark_deleted（备份 doc_row+四层删+墓碑+待实际删除审核项，可撤回）。
-    # 见 docs/DESIGN-audited-git-source.md。
+    # 见 docs/archive/DESIGN-audited-git-source.md。
     deletion_policy: str = "keep"
 
     @model_validator(mode="after")
@@ -155,6 +155,37 @@ class CodeGraphCfg(BaseModel):
     })
 
 
+class LaneConfidenceOverride(BaseModel):
+    """单 lane 的置信度参数覆盖（检索分道，见 docs/analysis/design-retrieval-layering.md）。
+
+    None/缺省 = 沿用全局 confidence 参数。reference lane 的代码级默认在
+    lane_confidence_override() 中给出（精确命中主导：gamma 提高、时间衰退弱化、
+    verification 只作展示不进排序分）。
+    """
+
+    gamma: Optional[float] = None
+    half_life_days: Optional[float] = None
+    time_floor: Optional[float] = None
+    verification_in_score: bool = True
+
+
+class LaneRetrievalCfg(BaseModel):
+    """单 lane 的检索行为参数（召回扩容、互串配额、FTS 相似度上限）。
+
+    recall_multiplier：向量库无 lane 结构化列时（旧库未回填），召回按此倍数扩容
+    再后过滤，补偿"非目标 lane 占据召回席位"的池缩水；列存在时下推 where，不扩容。
+    fts_sim_cap：BM25 命中相似度饱和上限（case lane 保持 0.5——FTS 仅兜底信号；
+    reference lane 提高让"术语精确命中"能参与排序）。
+    """
+
+    crossover_enabled: bool = True
+    crossover_top_n: int = 2
+    crossover_threshold: float = 0.75
+    crossover_recall: int = 30
+    recall_multiplier: float = 3.0
+    fts_sim_cap: float = 0.5
+
+
 class ConfidenceCfg(BaseModel):
     alpha: float = 0.6
     beta: float = 0.4
@@ -178,6 +209,11 @@ class ConfidenceCfg(BaseModel):
     # 反馈数据独立链（telemetry 库 → 离线推断 → confidence_feedback.json → 查询期 w_hist），
     # 不碰只读 kb.sqlite3，不改 compute_confidence 的确定性部分（审计可逆）。
     feedback_enabled: bool = False  # 总开关：False 时 w_hist=1.0（中性），不影响打分
+    # 遥测采集开关（独立于 feedback_enabled）：True + feedback_enabled=False =
+    # **shadow 模式**——只积累行为数据供离线分析/审核队列影响排序，不影响检索打分；
+    # 灰度验证后再开 feedback_enabled（分道设计的 T1→T3 路径，
+    # 见 docs/analysis/design-retrieval-layering.md §3.5）。
+    telemetry_enabled: bool = False
     feedback_half_life_days: float = 365.0  # 后验指数遗忘半衰期（复用 half_life_days 语义，可独立调）
     feedback_z: float = 1.0  # 后验下界 z（单侧置信分位数；冷启动保护强度，n_eff 大时 sd→0 无意义）
     feedback_n_min: float = 5.0  # n_eff 充分阈值（加权观察非次数；seed=1+1=2，数据部分≥3 超先验 1.5 倍才主导）
@@ -190,6 +226,9 @@ class ConfidenceCfg(BaseModel):
     # 强签名判定：kind 白名单（可配）+ weight 阈值（后继从反馈数据学，先搁置）+ 结构性排除
     strong_sig_kinds: list[str] = Field(default_factory=lambda: ["kernel", "op", "errcode", "acl_code"])
     strong_sig_weight_min: float = 2.5  # 强签名 weight 阈值（过滤短码如 drvRetCode=6 weight=1.0 根因太泛）
+    # 检索分道的 lane 级覆盖（key: case|reference）。空 = 代码级默认
+    # （reference：gamma=0.75 / half_life 3650 天 / time_floor 0.4 / verification 不进排序分）。
+    lanes: dict[str, LaneConfidenceOverride] = Field(default_factory=dict)
 
 
 class RetrievalCfg(BaseModel):
@@ -201,6 +240,10 @@ class RetrievalCfg(BaseModel):
     default_target_version: str = ""  # 查询未传版本时的兜底；建议查询时显式传版本
     prefer_unresolved_without_resolved: bool = True  # 无强匹配已解决问题时，优先列未解决（含规避方案）
     resolved_min_similarity: float = 0.5  # 已解决问题相似度低于此值时触发未解决优先
+    # 检索分道的 lane 级行为参数（key: case|reference）。空 = 代码级默认：
+    # case（互串：附 2 条 sim≥0.75 的参考）；reference（互串：附 3 条 sim≥0.55 的
+    # 案例、fts_sim_cap 0.75、召回扩容 3 倍）。见 LaneRetrievalCfg 注释。
+    lanes: dict[str, LaneRetrievalCfg] = Field(default_factory=dict)
 
 
 class ApiCfg(BaseModel):
@@ -208,6 +251,61 @@ class ApiCfg(BaseModel):
 
     host: str = "127.0.0.1"
     port: int = 8000
+
+
+# ---------------- 检索分道（lane）的代码级默认 ----------------
+# lane 是"查询意图"的分组：case=故障案例（issue/PR/讨论），reference=参考文档
+# （内网手册：doc_pdf/doc_markdown/doc_word/doc_excel/doc_html）。派生规则唯一，
+# 以 doc_kinds 的 source_type 前缀为准；两条 lane 各自独立召回、打分、截断，
+# 有界互串（crossover）。设计见 docs/analysis/design-retrieval-layering.md。
+
+_LANE_CONFIDENCE_DEFAULTS: dict[str, LaneConfidenceOverride] = {
+    # reference：精确命中主导（gamma 提高=相似度权重升），手册不过时（时间衰退
+    # 弱化），verification 只作可信度展示不进排序分（案例 lane 维持现状）。
+    "reference": LaneConfidenceOverride(gamma=0.75, half_life_days=3650.0,
+                                        time_floor=0.4, verification_in_score=False),
+}
+
+_LANE_RETRIEVAL_DEFAULTS: dict[str, LaneRetrievalCfg] = {
+    "case": LaneRetrievalCfg(crossover_top_n=2, crossover_threshold=0.75, crossover_recall=30),
+    "reference": LaneRetrievalCfg(crossover_top_n=3, crossover_threshold=0.55,
+                                  crossover_recall=30, fts_sim_cap=0.75),
+}
+
+
+def lane_for_source_type(source_type: str) -> str:
+    """source_type → lane：doc_* 是参考文档，其余是案例。"""
+    return "reference" if str(source_type or "").startswith("doc_") else "case"
+
+
+def lane_confidence_override(cfg: "ConfidenceCfg", lane: str) -> LaneConfidenceOverride:
+    """lane 生效的置信度覆盖（config 显式值 > 代码级默认）。"""
+    base = _LANE_CONFIDENCE_DEFAULTS.get(lane, LaneConfidenceOverride())
+    over = cfg.lanes.get(lane) if cfg is not None else None
+    if over is None:
+        return base
+    return LaneConfidenceOverride(
+        gamma=over.gamma if over.gamma is not None else base.gamma,
+        half_life_days=over.half_life_days if over.half_life_days is not None else base.half_life_days,
+        time_floor=over.time_floor if over.time_floor is not None else base.time_floor,
+        verification_in_score=over.verification_in_score,
+    )
+
+
+def lane_retrieval_cfg(cfg: "RetrievalCfg", lane: str) -> LaneRetrievalCfg:
+    """lane 生效的检索行为参数（config 显式值 > 代码级默认）。"""
+    base = _LANE_RETRIEVAL_DEFAULTS.get(lane, LaneRetrievalCfg())
+    over = cfg.lanes.get(lane) if cfg is not None else None
+    if over is None:
+        return base
+    return LaneRetrievalCfg(
+        crossover_enabled=over.crossover_enabled,
+        crossover_top_n=over.crossover_top_n,
+        crossover_threshold=over.crossover_threshold,
+        crossover_recall=over.crossover_recall,
+        recall_multiplier=over.recall_multiplier,
+        fts_sim_cap=over.fts_sim_cap,
+    )
 
 
 class VerifyCfg(BaseModel):
@@ -237,6 +335,7 @@ class TagCfg(BaseModel):
 
     - registry: 标签词典（全局唯一事实源），条目形态 {"name": "...", "tier": "domain|purpose"}
       （兼容裸字符串，tier 走启发式判定）；审核页新增/改名/改 tier 后同步回本段；
+    - devices: 设备词表：机型/芯片别名归一 + uses_chips 单向关系
     - stopwords: 拉丁词 token 过滤（如 guide/manual/doc 等文档形态词）；
     - min_len: token 成为标签候选的最小长度；
     - heading_max_chars: 标题直接作为候选的最大字符数（超长标题只参与词典子串匹配）。
@@ -289,6 +388,7 @@ class AppConfig(BaseModel):
         # 先注入本地 secrets（data/secrets.local.json）到环境变量，再校验——
         # 否则写入路径（require_keys=True）校验时看不到工作台配置的 key
         cfg._load_local_secrets()
+        cfg._apply_env_overrides()
         cfg.validate_runtime(require_keys=require_keys)
         cfg._warn_synced_data_paths()
         return cfg
@@ -306,6 +406,38 @@ class AppConfig(BaseModel):
             load_secrets(self)
         except Exception:
             pass  # 密钥文件缺失/损坏不影响启动（缺 key 时各自降级）
+
+    def _apply_env_overrides(self) -> None:
+        """部署期环境变量覆盖（容器编排用）。
+
+        动机：容器部署时服务地址随编排拓扑变化（kb 单独跑用外部 embedding 端点、
+        全栈跑指向 compose 内网服务名）——这类"随部署走"的 URL/模型名不必改 config.json，
+        在 compose 的 .env 里设置即可，同一份 config.json 通吃两种形态。
+
+        只覆盖**显式设置**了环境变量的字段；未设置 = 完全不干预（config.json 仍是
+        唯一事实源）。密钥不在此处覆盖（embedding api_key_env / OCR_API_KEY /
+        GITHUB_TOKEN 已是环境变量语义，.env 直接生效）：
+
+        - ``VLLM_KB_EMBEDDING_BASE_URL`` → embedding.base_url（全栈部署指向 vllm-embedding）；
+        - ``VLLM_KB_OCR_API_BASE`` / ``VLLM_KB_OCR_API_MODE`` / ``VLLM_KB_OCR_API_MODEL``
+          → image 源 ocr_api_base / ocr_api_mode / ocr_api_model（主 OCR 服务）；
+        - ``VLLM_KB_OCR_PP_BASE`` → image 源 ocr_pp_base（PP-OCR 独立服务第二意见）。
+        """
+        env_url = os.environ.get("VLLM_KB_EMBEDDING_BASE_URL", "").strip()
+        if env_url:
+            self.embedding.base_url = env_url
+        img = next((s for s in self.effective_sources() if s.type == "image"), None)
+        if img is None:
+            return
+        for env_key, field in (
+            ("VLLM_KB_OCR_API_BASE", "ocr_api_base"),
+            ("VLLM_KB_OCR_API_MODE", "ocr_api_mode"),
+            ("VLLM_KB_OCR_API_MODEL", "ocr_api_model"),
+            ("VLLM_KB_OCR_PP_BASE", "ocr_pp_base"),
+        ):
+            v = os.environ.get(env_key, "").strip()
+            if v:
+                setattr(img, field, v)
 
     # 数据根目录覆盖：存算分离时，API 服务端可通过环境变量指向远程数据目录，
     # 所有 data/* 相对路径都重定向到该目录（config.json 本身仍从项目根读取）。

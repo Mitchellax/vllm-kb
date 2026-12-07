@@ -201,8 +201,9 @@ class TestPdfSource(unittest.TestCase):
         self.assertEqual(d.source_id, "pdf:npu_hccn_tool_guide")
         # 文字层入库
         self.assertIn("hccn_tool", d.body)
-        # 验证状态：官方手册默认专家验证
-        self.assertEqual(d.extra["verification"], "expert")
+        # 验证状态：默认 unverified（2026-12 分道评审——"格式权威"由官方文档基线承担，
+        # expert 回归人工认证本义，审核台补标后提升）
+        self.assertEqual(d.extra["verification"], "unverified")
         self.assertEqual(d.extra["asset"]["format"], "pdf")
         self.assertEqual(d.extra["quality"]["text_source"], "text_layer")
         self.assertEqual(d.extra["asset"]["pages"], 1)

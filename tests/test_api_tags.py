@@ -124,19 +124,28 @@ class TestTagsApi(unittest.TestCase):
         self.assertNotIn("assets/pdf", d["body"])
 
     def test_search_has_tags_and_filter(self):
-        # FTS 命中（body 含 "memory"）
-        r = self.client.post("/search", json={"query": "memory", "top_k": 5})
+        # FTS 命中（body 含 "memory"）。pdf:guide 是 doc_*（reference lane）——
+        # 分道后 /search 默认 case lane 不再命中手册，需显式 lane=reference。
+        r = self.client.post("/search", json={"query": "memory", "top_k": 5, "lane": "reference"})
         self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["lane"], "reference")
         results = r.json()["results"]
         self.assertTrue(results)
         self.assertIn("tags", results[0])
         self.assertEqual(results[0]["doc_id"], "pdf:guide")
-        # filters.tags：含 HCCL → 保留；不存在的标签 → 空
-        r2 = self.client.post("/search", json={"query": "memory", "filters": {"tags": ["HCCL"]}})
+        # filters.tags：含 HCCL → 保留；不存在的标签 → 空（lane 内过滤）
+        r2 = self.client.post("/search", json={"query": "memory", "lane": "reference",
+                                               "filters": {"tags": ["HCCL"]}})
         docs = {x["doc_id"] for x in r2.json()["results"]}
         self.assertEqual(docs, {"pdf:guide"})
-        r3 = self.client.post("/search", json={"query": "memory", "filters": {"tags": ["不存在"]}})
+        r3 = self.client.post("/search", json={"query": "memory", "lane": "reference",
+                                               "filters": {"tags": ["不存在"]}})
         self.assertEqual(r3.json()["results"], [])
+        # case lane：case 文档可查（md:case 也是 doc_*——本库样例全是文件型，用 body 词探活）
+        r4 = self.client.post("/search", json={"query": "memory"})
+        self.assertEqual(r4.json()["lane"], "case")
+        self.assertTrue(all(not x["doc_id"].startswith(("pdf:", "md:", "word:", "excel:", "html:"))
+                            for x in r4.json()["results"]))
 
 
 if __name__ == "__main__":

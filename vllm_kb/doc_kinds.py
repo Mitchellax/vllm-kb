@@ -36,7 +36,9 @@ class DocKind:
       `"markdown"` = `#` 标题且同标题正文合成一段，`"lines"` = `##` 标题分组但**每行各自成块**）；
     - `external_doc`：是否算"外源文档"（审核台「文档管理」页收录）；
     - `default_verification`：该来源入库时的默认验证状态（人工可经审核台补标覆盖，
-      见 `review.review_verification`）。
+      见 `review.review_verification`）。历史注记：doc_pdf 曾默认 expert（2026-12
+      检索分道评审改为 unverified）——"格式权威"不等于"人工认证过"，PDF 的来源
+      可信度由 confidence 的官方文档基线承担，expert 回归人工认证本义。
     """
 
     source_type: str
@@ -58,7 +60,7 @@ class DocKind:
 KINDS: tuple[DocKind, ...] = (
     DocKind(source_type="doc_pdf", source="pdf", label="PDF", asset_sub="pdf",
             sid_prefix="pdf", suffixes=(".pdf",), section_splitter="pdf",
-            external_doc=True, default_verification="expert"),
+            external_doc=True, default_verification="unverified"),
     DocKind(source_type="doc_markdown", source="markdown", label="Markdown", asset_sub="md",
             sid_prefix="md", suffixes=(".md", ".markdown"), section_splitter="markdown",
             external_doc=True, default_verification="unverified"),

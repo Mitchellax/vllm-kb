@@ -27,7 +27,12 @@ from .confidence import (
     version_at_date,
     version_weight,
 )
-from .config import AppConfig
+from .config import (
+    AppConfig,
+    lane_confidence_override,
+    lane_for_source_type,
+    lane_retrieval_cfg,
+)
 from .embed import EmbeddingClient
 from .vectorstore import BaseVectorStore, ReadOnlyVectorStore, build_vector_store
 
@@ -141,12 +146,17 @@ class SearchEngine:
         filters: Optional[dict] = None,  # 如 {"status": "closed", "component": "vllm-ascend", "min_created": "..."}
         component: Optional[str] = None,
         version: Optional[str] = None,
+        lane: Optional[str] = None,
     ) -> list[SearchResult]:
         """检索。
 
         - 组件查询：query 形如 "vllm-ascend:0.18.0 GLM5.1 PD分离P节点挂死"，
           或显式传 component/version（优先于 query 前缀解析）；
         - target_version：普通（无组件）查询的版本参数，沿用旧语义。
+        - lane：检索分道（"case" 案例 lane / "reference" 参考 lane / None 不过滤）。
+          lane 是查询意图分组：手册与 issue 各自独立召回、打分、截断，互不挤占；
+          分道派生规则与参数见 config.lane_for_source_type / lane_*_cfg。
+          过滤词支持 device（机型，经设备词表归一）。
         """
         parsed_comp, parsed_ver, semantic = parse_component_query(query)
         comp = component or parsed_comp
@@ -191,6 +201,15 @@ class SearchEngine:
                 self._embed_failed(e)
                 print(f"[warn] embedding 不可用（{type(e).__name__}: {str(e)[:80]}），降级为全文检索")
 
+        # 分道参数：lane 生效时取该道的检索行为参数（互串/召回扩容/FTS 上限）与
+        # 置信度覆盖；向量库无 lane 结构化列（旧库未回填）时按倍数扩容召回，
+        # 再靠合并后的 lane 过滤补偿（召回池缩水由扩容抵消）。
+        lcfg = lane_retrieval_cfg(self.cfg.retrieval, lane) if lane in ("case", "reference") else None
+        recall_top_k = self.cfg.retrieval.vector_top_k
+        if lcfg is not None and not getattr(self.vector_store, "has_lane_column", True):
+            recall_top_k = max(top_k or self.cfg.retrieval.final_top_k,
+                               int(self.cfg.retrieval.vector_top_k * lcfg.recall_multiplier))
+
         # 只读模式：本次查询用独立的只读 SQLite 连接（线程安全 + 写必败）
         conn = self._ro_conn() if self.read_only else self.conn
 
@@ -199,11 +218,12 @@ class SearchEngine:
         if embed_ok:
             vector_hits = {
                 h.id: h
-                for h in self.vector_store.search(q_vec, self.cfg.retrieval.vector_top_k)
+                for h in self.vector_store.search(q_vec, recall_top_k, lane=lane)
             }
         # 2) 全文召回（BM25），并与向量结果合并（只读连接仅在 FTS 阶段使用，用后即关）
         try:
-            fts_hits = self._fts_search(semantic, self.cfg.retrieval.fts_top_k, conn=conn)
+            fts_hits = self._fts_search(semantic, self.cfg.retrieval.fts_top_k, conn=conn,
+                                        lane=lane, sim_cap=lcfg.fts_sim_cap if lcfg else 0.5)
             merged: dict[str, dict] = {}
             for hid, hit in vector_hits.items():
                 m = dict(hit.meta or {})
@@ -227,6 +247,17 @@ class SearchEngine:
                 conn.close()
 
         # 3) 过滤
+        # 3a) 分道兜底：召回侧下推失效（旧向量库无 lane 列）时，这里保证不串道
+        if lane:
+            merged = {
+                hid: m for hid, m in merged.items()
+                if lane_for_source_type(m["meta"].get("source_type", "")) == lane
+            }
+        # 3b) 机型过滤（参考 lane 的结构化检索；经设备词表别名归一）
+        if filters and "device" in filters:
+            merged = {hid: m for hid, m in merged.items()
+                      if self._device_match(m["meta"], filters["device"])}
+        # 3c) 通用过滤（status/source_type/component/created/tags…）
         if filters:
             merged = {
                 hid: m for hid, m in merged.items() if self._pass_filters(m["meta"], filters)
@@ -234,6 +265,15 @@ class SearchEngine:
 
         # 4) 置信度重排（每个文档按其生效版本参考计算）
         c_cfg = self.cfg.confidence
+        lane_over = lane_confidence_override(c_cfg, lane) if lane else None
+        if lane_over is not None:
+            upd = {k: v for k, v in (
+                ("gamma", lane_over.gamma),
+                ("half_life_days", lane_over.half_life_days),
+                ("time_floor", lane_over.time_floor),
+            ) if v is not None}
+            if upd:
+                c_cfg = c_cfg.model_copy(update=upd)
         results = []
         for hid, m in merged.items():
             if m["sim"] < self.cfg.retrieval.min_similarity:
@@ -264,8 +304,12 @@ class SearchEngine:
                 # 不信任入库时存储的 reliability（可能早于 kind 规则生成）：
                 # 查询时按字段 + kind 现场重算，保证 kind 降权始终生效
                 kind=meta.get("kind"),
-                # 验证状态（维度 B）：expert/tested/unverified 作为可靠度下限提升
-                verification=meta.get("verification"),
+                # 验证状态（维度 B）：expert/tested/unverified 作为可靠度下限提升。
+                # reference lane 不进排序分（手册的"权威"不是"相关"，verification 只作
+                # 展示与平票裁决），案例 lane 维持现状。
+                verification=(meta.get("verification")
+                              if (lane_over is None or lane_over.verification_in_score)
+                              else None),
                 # 行为遥测反馈（历史可靠度 w_hist）：按 doc_id 查反馈表
                 doc_id=meta.get("doc_id"),
             )
@@ -389,10 +433,14 @@ class SearchEngine:
 
     # ---------------- FTS ----------------
 
-    def _fts_search(self, query: str, limit: int, conn: Optional[sqlite3.Connection] = None) -> dict[str, tuple[float, str]]:
+    def _fts_search(self, query: str, limit: int, conn: Optional[sqlite3.Connection] = None,
+                    lane: Optional[str] = None, sim_cap: float = 0.5) -> dict[str, tuple[float, str]]:
         """FTS5 短语匹配（查询侧 jieba 分词）；失败则退化为单 token 前缀。
 
         分词只作用于查询串与索引列（indexed_text），返回文本为原文（snippet 展示）。
+        lane 生效时在 SQL 内 JOIN docs 下推分道过滤（过滤在 LIMIT 之前——先截断再过滤
+        会让候选池系统性偏斜）；sim_cap 是 BM25 相似度饱和上限（reference lane 提高，
+        让术语精确命中参与排序）。
         """
         from .fts_tokenizer import query_tokens
 
@@ -401,28 +449,37 @@ class SearchEngine:
         if not toks:
             return {}
         phrase = '"' + " ".join(toks) + '"'
-        rows = self._fts_query(phrase, limit, conn=conn)
+        rows = self._fts_query(phrase, limit, conn=conn, lane=lane, sim_cap=sim_cap)
         if not rows:
             # 退化为 token 前缀 OR 匹配
             fallback = " OR ".join(f'"{t}"*' for t in toks[:8])
-            rows = self._fts_query(fallback, limit, conn=conn)
+            rows = self._fts_query(fallback, limit, conn=conn, lane=lane, sim_cap=sim_cap)
         return {r[0]: (r[1], r[2]) for r in rows}
 
-    def _fts_query(self, match_expr: str, limit: int, conn: Optional[sqlite3.Connection] = None) -> list[tuple[str, float, str]]:
+    def _fts_query(self, match_expr: str, limit: int, conn: Optional[sqlite3.Connection] = None,
+                   lane: Optional[str] = None, sim_cap: float = 0.5) -> list[tuple[str, float, str]]:
         conn = conn or self.conn
+        # 分道下推：JOIN docs 按 source_type 过滤，且在 LIMIT 之前。
+        # INNER JOIN 要求 docs 行存在——真实数据恒有（chunks 由文档派生）。
+        lane_cond = ""
+        if lane == "reference":
+            lane_cond = " AND docs.source_type LIKE 'doc_%'"
+        elif lane == "case":
+            lane_cond = " AND docs.source_type NOT LIKE 'doc_%'"
         try:
             cur = conn.execute(
-                """SELECT chunk_id, bm25(chunks_fts) AS s, text
-                   FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY s LIMIT ?""",
+                f"""SELECT chunks_fts.chunk_id, bm25(chunks_fts) AS s, chunks_fts.text
+                    FROM chunks_fts JOIN docs ON docs.source_id = chunks_fts.doc_id
+                    WHERE chunks_fts MATCH ?{lane_cond} ORDER BY s LIMIT ?""",
                 (match_expr, limit),
             )
             out = []
             for chunk_id, s, text in cur.fetchall():
                 # FTS5 bm25() 返回负值，越负（|s| 越大）匹配越好（ORDER BY s ASC）。
                 # 映射为 0..1 相似度：随 |s| 单调递增的饱和函数；
-                # 上限 0.5：FTS 仅是兜底信号，不应压过真实的向量语义命中。
+                # 上限（case lane 0.5）：FTS 仅是兜底信号，不应压过真实的向量语义命中。
                 b = abs(float(s))
-                sim = min(0.5, b / (b + 3.0))
+                sim = min(sim_cap, b / (b + 3.0))
                 out.append((chunk_id, sim, text))
             return out
         except sqlite3.OperationalError:
@@ -449,6 +506,8 @@ class SearchEngine:
         meta = {
             "doc_id": doc_id[0],
             "source_type": row[0],
+            # lane 派生（分道兜底过滤用）：FTS-only 命中的 meta 没有向量库的 lane 列
+            "lane": lane_for_source_type(row[0]),
             "url": row[1],
             "title": row[2],
             "created_at": row[3],
@@ -497,6 +556,61 @@ class SearchEngine:
             if not want.issubset(have):
                 return False
         return True
+
+    def _device_match(self, meta: dict, device: str) -> bool:
+        """机型过滤（参考 lane 结构化检索）：查询词经设备词表归一（别名→canonical），
+        与文档 devices 列表（入库期从标题/标签提取，见 ingest.chunk_meta）求交；
+        旧数据无 devices 时退化为标题/标签/labels 的别名子串匹配。词表为空按字面量。"""
+        from .tagging import DeviceGlossary
+
+        q = str(device or "").strip()
+        if not q:
+            return True
+        names = {q.lower()}
+        for e in DeviceGlossary.load(self.cfg).match(q):
+            names.update(a.lower() for a in [e.name] + e.aliases)
+        doc_devices = {str(d).lower() for d in (meta.get("devices") or [])}
+        if doc_devices and (doc_devices & names):
+            return True
+        hay = " ".join([str(meta.get("title") or ""),
+                        " ".join(meta.get("labels") or []),
+                        " ".join(meta.get("tags") or [])]).lower()
+        return any(n in hay for n in names)
+
+    def search_layered(
+        self,
+        query: str,
+        target_version: Optional[str] = None,
+        now: Optional[datetime] = None,
+        top_k: Optional[int] = None,
+        filters: Optional[dict] = None,
+        component: Optional[str] = None,
+        version: Optional[str] = None,
+        lane: str = "case",
+    ) -> tuple[list[SearchResult], list[SearchResult], str]:
+        """分道检索 + 有界互串（crossover）。
+
+        返回 (主 lane 结果, 相关 lane 结果, lane)。互串：主 lane 结果尾部附另一道
+        的少量高相似命中（阈值/配额/召回量见 retrieval.lanes.<lane>.crossover_*），
+        在响应里独立分组、不占主列表席位——手册与 issue 各回各家，又不完全失联。
+        """
+        lane = lane if lane in ("case", "reference") else "case"
+        main = self.search(query, target_version=target_version, now=now, top_k=top_k,
+                           filters=filters, component=component, version=version, lane=lane)
+        lcfg = lane_retrieval_cfg(self.cfg.retrieval, lane)
+        related: list[SearchResult] = []
+        if lcfg.crossover_enabled and main:
+            ctx = self.last_context
+            other = "reference" if lane == "case" else "case"
+            rel = self.search(query, target_version=target_version, now=now,
+                              top_k=lcfg.crossover_recall, filters=filters,
+                              component=component, version=version, lane=other)
+            main_doc_ids = {r.doc_id for r in main}
+            related = [r for r in rel
+                       if r.similarity >= lcfg.crossover_threshold
+                       and r.doc_id not in main_doc_ids][:lcfg.crossover_top_n]
+            self.last_context = ctx  # 互串查询不改写主查询上下文
+        return main, related, lane
 
 
 # ---------------- 标题精确检索（能力2） ----------------

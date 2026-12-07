@@ -213,7 +213,11 @@ def reliability_score(
     if explicit is not None:
         return explicit
     table = cfg.reliability if cfg else ConfidenceCfg().reliability
-    if source_type in ("doc", "official_doc", "release_note"):
+    if source_type.startswith("doc_") or source_type in ("doc", "official_doc", "release_note"):
+        # 文件型来源（doc_pdf/doc_markdown/doc_word/doc_excel/doc_html，doc_kinds 声明）
+        # 与历史官方文档类型同基线——内网手册是权威参考资料（0.85）。
+        # 注意：这是"来源可信度"基线，不是检索相关性；手册与 issue 的相关性竞争
+        # 由检索分道（lane）解决，见 docs/analysis/design-retrieval-layering.md。
         base = table.get("official_doc", 0.85)
     elif source_type == "wiki":
         base = table.get("wiki", 0.7)

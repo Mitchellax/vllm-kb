@@ -136,9 +136,12 @@ class DocVerificationTest(unittest.TestCase):
     # ---------- 回写闭环 ----------
 
     def test_approve_writes_overlay_and_refreshes_docs(self):
-        """认证 → 覆盖层 + docs 行**立即**更新（不等下次构建）。"""
+        """认证 → 覆盖层 + docs 行**立即**更新（不等下次构建）。
+
+        2026-12 分道评审：doc_* 基线 0.85、unverified 不降权——md 文档 unverified
+        即 0.85，认证到 tested 数字不变（max 语义）；覆盖层回写闭环本身不变。"""
         self.ingest()
-        self.assertEqual(self.verif(), ("unverified", 0.5))
+        self.assertEqual(self.verif(), ("unverified", 0.85))
         seed_verification_pending(self.cfg, self.review_store)
         r = review_verification(self.cfg, self.review_store, self.item_id(), "approved", "tester")
         self.assertEqual(r["verification"], "tested")
@@ -201,7 +204,7 @@ class DocVerificationTest(unittest.TestCase):
         self.assertEqual(self.verif(), ("tested", 0.85))
         r = review_verification(self.cfg, self.review_store, iid, "suspected", "tester")
         self.assertEqual(r["verification"], "unverified")
-        self.assertEqual(self.verif(), ("unverified", 0.5))
+        self.assertEqual(self.verif(), ("unverified", 0.85))
         conn = sqlite3.connect(self.kb)
         try:
             self.assertEqual(load_doc_verification_conn(conn), {}, "覆盖层没清干净")
@@ -243,10 +246,18 @@ class DocVerificationTest(unittest.TestCase):
     # ---------- 查询期效果 ----------
 
     def test_query_time_reliability_reflects_approval(self):
-        """**目的验证**：认证后检索算出的 w_rel 从 0.5 提到 0.85（不只是库里的数字）。"""
+        """**目的验证**：认证后检索算出的 w_rel 提升（不只是库里的数字）。
+
+        2026-12 分道评审后 doc_* 基线 0.85、unverified 不降权——md 文档的认证
+        在 max 语义下不再产生数字提升。提升叙事改用社区源：open issue 0.4 +
+        expert 认证 → 0.95。"""
         from vllm_kb.search import SearchEngine
 
-        self.ingest()
+        gh = KbDocument(source_type="github_issue",
+                        source_id="github:vllm-project-vllm-ascend:issue:9",
+                        url="", title="HCCL 超时排查", body="HCCL 超时排查步骤",
+                        extra={"verification": "unverified"})
+        self.ingest(gh)
 
         def rel() -> float:
             engine = SearchEngine(self.cfg, read_only=True)
@@ -257,10 +268,11 @@ class DocVerificationTest(unittest.TestCase):
             self.assertTrue(res, "检索无结果")
             return res[0].confidence.reliability
 
-        self.assertEqual(rel(), 0.5)
+        self.assertEqual(rel(), 0.5)  # open 0.4 + unverified 保底 0.5（max 语义）
         seed_verification_pending(self.cfg, self.review_store)
-        review_verification(self.cfg, self.review_store, self.item_id(), "approved", "tester")
-        self.assertEqual(rel(), 0.85, "认证后检索期 w_rel 未提升")
+        review_verification(self.cfg, self.review_store, self.item_id(), "approved", "tester",
+                            result={"verification": "expert"})
+        self.assertEqual(rel(), 0.95, "认证后检索期 w_rel 未提升")
 
     # ---------- --rebuild 保住人工成果 ----------
 
