@@ -1906,5 +1906,45 @@ class TestTimelineCrossrefs(unittest.TestCase):
             self.assertEqual(docs[0].extra["crossrefs"][0]["number"], 10260)
 
 
+class TestGithubPullerPaths(unittest.TestCase):
+    """GithubPuller 路径解析回归（2026-12-07）：VLLM_KB_DATA_ROOT 数据根重定向
+    对 github 源生效（app_cfg 透传），与文件型来源 resolve 语义一致。"""
+
+    def test_puller_honors_data_root_redirect(self):
+        """GithubPuller 路径重定向回归（2026-12-07）：提供 app_cfg 时 raw/checkpoint
+        经 AppConfig.resolve——VLLM_KB_DATA_ROOT 对 github 源生效，与文件型来源
+        语义一致；未提供 app_cfg 保持 project_root 直拼的旧形态（既有调用零改动）。"""
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            data_root = Path(td) / "data_root"
+            os.environ["VLLM_KB_DATA_ROOT"] = str(data_root)
+            self.addCleanup(os.environ.pop, "VLLM_KB_DATA_ROOT", None)
+            src = make_source(token="fake", raw_dir="data/raw/gh",
+                              checkpoint_file="data/checkpoints/gh.json")
+            from vllm_kb.config import AppConfig
+
+            cfg = AppConfig.model_validate({"sources": [dict(src)]})
+            puller = GithubPuller(src, PROJECT_ROOT, app_cfg=cfg)
+            self.assertEqual(puller.raw_dir, data_root / "raw" / "gh")
+            self.assertEqual(puller.checkpoint_path, data_root / "checkpoints" / "gh.json")
+            # 绝对路径配置不受数据根影响（resolve 语义）
+            abs_src = make_source(token="fake", raw_dir=str(Path(td) / "abs" / "raw"))
+            puller_abs = GithubPuller(abs_src, PROJECT_ROOT, app_cfg=cfg)
+            self.assertEqual(puller_abs.raw_dir, Path(td) / "abs" / "raw")
+
+    def test_puller_without_app_cfg_keeps_legacy_paths(self):
+        """未提供 app_cfg（tests/直连调用方的既有形态）→ project_root 直拼不变。"""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            src = make_source(token="fake", raw_dir=f"{td}/raw",
+                              checkpoint_file=f"{td}/cp.json")
+            puller = GithubPuller(src, PROJECT_ROOT)
+            self.assertEqual(puller.raw_dir, PROJECT_ROOT / f"{td}/raw")
+            self.assertEqual(puller.checkpoint_path, PROJECT_ROOT / f"{td}/cp.json")
+
+
 if __name__ == "__main__":
     unittest.main()

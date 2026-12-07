@@ -54,7 +54,9 @@ class GithubSource(BaseSource):
         super().__init__(cfg, project_root, app_cfg=app_cfg)
         from ..github_pull import GithubPuller, recanonicalize
 
-        self.puller = GithubPuller(cfg, project_root)
+        # app_cfg 透传：raw/checkpoint 经 AppConfig.resolve（VLLM_KB_DATA_ROOT
+        # 数据根重定向对 github 源同样生效，与文件型来源语义一致）
+        self.puller = GithubPuller(cfg, project_root, app_cfg=app_cfg)
         self._recanonicalize = recanonicalize
 
     def pull(self, limit: Optional[int] = None,
@@ -84,4 +86,4 @@ class GithubSource(BaseSource):
         return self.puller.pull(**pull_kwargs)
 
     def canonicalize(self) -> list[KbDocument]:
-        return self._recanonicalize(self.cfg, self.project_root)
+        return self._recanonicalize(self.cfg, self.project_root, app_cfg=self.app_cfg)

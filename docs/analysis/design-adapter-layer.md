@@ -61,9 +61,11 @@ image 15 键（ocr_*）、文件型 path + 各自特有键全部声明。
 
 ## 4. 已知遗留（记录不阻塞）
 
-- `GithubPuller` 的 raw/checkpoint 用 `project_root / raw_dir` 直拼，**不经
-  `VLLM_KB_DATA_ROOT` 重定向**（与文件型来源的 resolve 语义不一致）——部署上
-  data/ 布局不变故无影响，跨数据根迁移时需注意；
+- ~~`GithubPuller` 的 raw/checkpoint 不经 `VLLM_KB_DATA_ROOT` 重定向~~
+  **已修复（2026-12-07）**：GithubPuller/GithubSource/recanonicalize 透传
+  `app_cfg`，提供时经 `AppConfig.resolve` 解析 raw/checkpoint（数据根重定向
+  对 github 源生效，与文件型来源一致）；未提供 app_cfg 保持 project_root
+  直拼的旧形态（既有调用零改动）；
 - `_sha_cache_file()`（common.py）写 `PROJECT_ROOT/data/parsed/.file_sha.json`，
   同样不随数据根重定向——容器部署时缓存不跨重建共享（无害）；
 - Word/Html 的 `_write_tables`、Pdf/Word 的 `_doc_from_extract` 三胞胎未收敛

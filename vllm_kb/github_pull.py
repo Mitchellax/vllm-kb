@@ -25,7 +25,7 @@ import random
 import re
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import requests
 
@@ -33,6 +33,9 @@ from .components import default_component_for_repo, extract_component_versions
 from .config import PROJECT_ROOT, SourceCfg
 from .models import KbDocument, VersionSpan
 from .net import github_api_base, get_session, insecure_from_env, parse_json
+
+if TYPE_CHECKING:
+    from .config import AppConfig
 
 
 class GithubUnreachable(RuntimeError):
@@ -77,7 +80,8 @@ class GithubPuller:
     STALL_RETRIES = 2
     STALL_RETRY_SECONDS = 1.0
 
-    def __init__(self, source: SourceCfg, project_root: Path = PROJECT_ROOT):
+    def __init__(self, source: SourceCfg, project_root: Path = PROJECT_ROOT,
+                 app_cfg: Optional["AppConfig"] = None):
         self.source = source
         self.id = source.id
         self.repo = source.get("repo", "vllm-project/vllm")
@@ -117,10 +121,19 @@ class GithubPuller:
             print(f"[github:{self.id}] incremental_transport={self.incremental_transport!r} "
                   f"非法（rest|graphql），按 rest 处理")
             self.incremental_transport = "rest"
-        self.raw_dir = project_root / source.get("raw_dir", f"data/raw/{source.id}")
-        self.checkpoint_path = project_root / source.get(
-            "checkpoint_file", f"data/checkpoints/{source.id}.json"
-        )
+        # raw/checkpoint 路径：提供 app_cfg 时经 AppConfig.resolve 解析（支持
+        # VLLM_KB_DATA_ROOT 数据根重定向，与文件型来源的 resolve 语义一致）；
+        # 未提供时保持 project_root 直拼的旧形态（tests/直连调用方零改动）。
+        self.app_cfg = app_cfg
+        if app_cfg is not None:
+            self.raw_dir = app_cfg.resolve(source.get("raw_dir", f"data/raw/{source.id}"))
+            self.checkpoint_path = app_cfg.resolve(
+                source.get("checkpoint_file", f"data/checkpoints/{source.id}.json"))
+        else:
+            self.raw_dir = project_root / source.get("raw_dir", f"data/raw/{source.id}")
+            self.checkpoint_path = project_root / source.get(
+                "checkpoint_file", f"data/checkpoints/{source.id}.json"
+            )
 
         self.session = get_session(self.insecure)
         self.session.headers.update(
@@ -1294,13 +1307,14 @@ def load_canonical(path: str | Path) -> list[KbDocument]:
     return docs
 
 
-def recanonicalize(source: SourceCfg, project_root: Path = PROJECT_ROOT) -> list[KbDocument]:
+def recanonicalize(source: SourceCfg, project_root: Path = PROJECT_ROOT,
+                   app_cfg: Optional["AppConfig"] = None) -> list[KbDocument]:
     """从该来源的原始 JSON（issues/、prs/、comments/）再生 canonical 文档。
 
     代码升级（版本提取逻辑、PR 映射等）后无需重新调用 GitHub API：
     原始快照是事实源，canonical 是可再生的派生物。
     """
-    puller = GithubPuller(source, project_root)
+    puller = GithubPuller(source, project_root, app_cfg=app_cfg)
     raw = puller.raw_dir
     docs: list[KbDocument] = []
     for kind in ("issues", "prs"):
