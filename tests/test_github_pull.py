@@ -1274,7 +1274,9 @@ class TestPullModes(unittest.TestCase):
                     self.assertEqual(params["direction"], "desc")
                     return _Resp([list_item, known_list])
                 if url.endswith("/pulls/21"):
-                    raise requests.HTTPError("404", response=mock.Mock(status_code=404))
+                    # 列表载荷已知 21 是 issue（无 pull_request 字段）——
+                    # 不得探测 /pulls（2026-12-07 修复的 404 噪音）
+                    raise AssertionError(f"issue 候选不应探测 /pulls: {url}")
                 if url.endswith("/issues/21"):
                     return _Resp(detail)
                 raise AssertionError(f"unexpected url: {url}")
@@ -1326,6 +1328,54 @@ class TestPullModes(unittest.TestCase):
             self.assertEqual(seen_pages, [2], "应从续传页码继续，而非第 1 页重翻")
             cp2 = puller._load_checkpoint()
             self.assertIsNone(cp2["graphql"].get("rest_window"))
+
+    def test_fetch_and_save_item_is_pr_hint(self):
+        """is_pr 提示决定端点选择：issue 直取 /issues/{n}（不探测 /pulls）、
+        PR 直取 /pulls/{n}；None（--numbers 场景）保留探测语义（2026-12-07 修复）。"""
+        import tempfile
+        import requests
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            puller = self._make_puller(td)
+            cp: dict = {"issues": {}}
+            urls: list = []
+
+            class _Resp:
+                def __init__(self, payload):
+                    self._payload = payload
+                    self.status_code = 200
+
+                def json(self):
+                    return self._payload
+
+            def fake_get(url, params=None):
+                urls.append(url)
+                if url.endswith('/issues/30'):
+                    return _Resp({'number': 30, 'title': 't', 'body': 'b', 'state': 'open',
+                                  'labels': [], 'created_at': '2026-01-01T00:00:00Z',
+                                  'updated_at': '2026-01-01T00:00:00Z', 'html_url': 'u30'})
+                if url.endswith('/pulls/31'):
+                    return _Resp({'number': 31, 'title': 't', 'body': 'b', 'state': 'open',
+                                  'labels': [], 'created_at': '2026-01-01T00:00:00Z',
+                                  'updated_at': '2026-01-01T00:00:00Z', 'html_url': 'u31',
+                                  'merged': False, 'merge_commit_sha': None})
+                if url.endswith('/pulls/32'):
+                    raise requests.HTTPError('404', response=mock.Mock(status_code=404))
+                if url.endswith('/issues/32'):
+                    return _Resp({'number': 32, 'title': 't', 'body': 'b', 'state': 'open',
+                                  'labels': [], 'created_at': '2026-01-01T00:00:00Z',
+                                  'updated_at': '2026-01-01T00:00:00Z', 'html_url': 'u32'})
+                raise AssertionError(f'unexpected url: {url}')
+
+            with mock.patch.object(puller, '_get', side_effect=fake_get):
+                self.assertEqual(puller._fetch_and_save_item(cp, 30, is_pr=False), 'new')
+                self.assertEqual(puller._fetch_and_save_item(cp, 31, is_pr=True), 'new')
+                self.assertEqual(puller._fetch_and_save_item(cp, 32, is_pr=None), 'new')
+            self.assertTrue(urls[0].endswith('/issues/30'), 'issue 直取 issues 端点')
+            self.assertTrue(urls[1].endswith('/pulls/31'), 'PR 直取 pulls 端点')
+            self.assertTrue(urls[2].endswith('/pulls/32'), 'None 探测 /pulls（兼容语义）')
+            self.assertTrue(urls[3].endswith('/issues/32'), '404 退 /issues')
 
     # ---------- 状态同步（refresh：远端 updatedAt 变化 → 重拉覆盖） ----------
 

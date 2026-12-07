@@ -841,7 +841,9 @@ class GithubPuller:
                     if not self._needs_refresh(node, rec, since):
                         skip_count += 1
                         continue
-                action = self._fetch_and_save_item(cp, number)
+                # 列表载荷已知类型：issue → /issues/{n}、PR → /pulls/{n}，不做端点探测
+                action = self._fetch_and_save_item(cp, number,
+                                                   is_pr="pull_request" in item)
                 if action == "new":
                     new_count += 1
                 elif action == "refresh":
