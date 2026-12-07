@@ -871,44 +871,40 @@ class GithubPuller:
         self._save_checkpoint(cp)
         return new_count, refresh_count, skip_count
 
-    def _fetch_and_save_item(self, cp: dict, number: int) -> str:
-        """单条完整获取并落盘（REST）：issue → /issues/{n}，PR → /pulls/{n}
-        （merged/head 信息只在 pulls 端点）+ 评论 + timeline + checkpoint 登记。
-        返回 "new"（checkpoint 无记录）| "refresh"（有记录，按更新重拉）| "skip"（404）。"""
+    def _fetch_and_save_item(self, cp: dict, number: int,
+                             is_pr: Optional[bool] = None) -> str:
+        """单条完整获取并落盘（REST）：PR → /pulls/{n}（merged/head 只在 pulls
+        端点），issue → /issues/{n}，+ 评论 + timeline + checkpoint 登记。
+        返回 "new"（checkpoint 无记录）| "refresh"（有记录，按更新重拉）| "skip"（404）。
+
+        is_pr：候选类型提示。REST 窗口走查从列表载荷已知类型（直接选对端点，
+        不探测——issue 试 /pulls 必然 404，纯噪音）；None（类型未知，如 --numbers
+        定向补拉）→ 先试 /pulls/{n}（404 退 /issues/{n}）。"""
         import requests
 
         sn = str(number)
         action = "refresh" if sn in cp["issues"] else "new"
-        item: dict = {}
-        kind = ""
+        if is_pr is None:
+            # 类型未知：探测式补拉（--numbers 场景）——先试 /pulls/{n}，404 退 /issues/{n}
+            try:
+                data = parse_json(self._get(f"{self.base}/repos/{self.repo}/pulls/{number}"),
+                                  f"#{number} pulls 响应")
+                is_pr = True
+            except requests.HTTPError as e:
+                if e.response is not None and e.response.status_code != 404:
+                    raise
+                is_pr = False
+        endpoint = f"{self.base}/repos/{self.repo}/{'pulls' if is_pr else 'issues'}/{number}"
+        what = f"#{number} {'pulls' if is_pr else 'issues'} 响应"
         try:
-            data = parse_json(self._get(f"{self.base}/repos/{self.repo}/pulls/{number}"),
-                              f"#{number} pulls 响应")
-            item = self._item_from_rest(data, is_pr=True)
-            kind = "prs"
+            data = parse_json(self._get(endpoint), what)
+            item = self._item_from_rest(data, is_pr=is_pr)
+            kind = "prs" if is_pr else "issues"
         except requests.HTTPError as e:
             if e.response is not None and e.response.status_code != 404:
                 raise
-            try:
-                data = parse_json(self._get(f"{self.base}/repos/{self.repo}/issues/{number}"),
-                                  f"#{number} issues 响应")
-            except requests.HTTPError as e2:
-                if e2.response is not None and e2.response.status_code == 404:
-                    print(f"[github:{self.id}] #{number} 不存在（pulls/issues 均 404），跳过")
-                    return "skip"
-                raise
-            # issues 端点对 PR 也会返回（带 pull_request 字段）——补拉 pulls 拿 merged 信息
-            if data.get("pull_request"):
-                try:
-                    data = parse_json(self._get(f"{self.base}/repos/{self.repo}/pulls/{number}"),
-                                      f"#{number} pulls（补拉 merged）响应")
-                except requests.HTTPError:
-                    pass  # merged 信息缺失，降级用 issues 端点数据
-                item = self._item_from_rest(data, is_pr=True)
-                kind = "prs"
-            else:
-                item = self._item_from_rest(data, is_pr=False)
-                kind = "issues"
+            print(f"[github:{self.id}] #{number} 不存在（404），跳过")
+            return "skip"
         comments = self._get_comments(number) if self.fetch_comments else []
         self._save_raw(kind, number, item)
         if comments:
