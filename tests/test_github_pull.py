@@ -375,7 +375,7 @@ class TestGithubConvert(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             src = make_source(repo="vllm-project/vllm-ascend", raw_dir=str(Path(td) / "raw"),
-                              fetch_comments=False)
+                              fetch_comments=False, fetch_timeline=False)
             puller = GithubPuller(src, PROJECT_ROOT)
             after_values: list = []
 
@@ -392,12 +392,13 @@ class TestGithubConvert(unittest.TestCase):
             puller._graphql_request = fake_request
             cp = {"issues": {}}
             g = {}
-            new_count, refresh_count, skip_count = puller._collect_graphql(cp, g, kind="issues")
+            new_count, refresh_count, skip_count = puller._walk_full_graphql(cp, g, "issues")
             self.assertEqual(new_count, 3)
             self.assertEqual(refresh_count, 0)
             self.assertEqual(skip_count, 0)
             self.assertEqual(after_values, [None, "C1"])  # 第二次请求必须带上第一页的 endCursor
-            self.assertTrue(g["issues_done"])
+            # 2026-12：done 退役，完成语义 = 水位线建立（max updatedAt）
+            self.assertEqual(g.get("issues_since"), "2026-01-01T00:00:00Z")
             self.assertEqual(sorted(cp["issues"]), ["1", "2", "3"])
 
     def test_graphql_stalled_cursor_retries_then_skips(self):
@@ -406,7 +407,7 @@ class TestGithubConvert(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             src = make_source(repo="vllm-project/vllm-ascend", raw_dir=str(Path(td) / "raw"),
-                              fetch_comments=False)
+                              fetch_comments=False, fetch_timeline=False)
             puller = GithubPuller(src, PROJECT_ROOT)
             requests = {"n": 0}
 
@@ -419,13 +420,13 @@ class TestGithubConvert(unittest.TestCase):
             puller._graphql_request = stuck_request
             cp = {"issues": {}}
             g = {}
-            new_count, refresh_count, skip_count = puller._collect_graphql(cp, g, kind="issues")
+            new_count, refresh_count, skip_count = puller._walk_full_graphql(cp, g, "issues")
             # 首页已收 1 条；此后 endCursor 恒为 C1：首页 1 次 + 检测到重复 1 次 +
             # 重试 STALL_RETRIES 次后跳过，不再发请求、不抛异常、kind 不置 done（下次续传）。
             self.assertEqual(new_count, 1)
             self.assertEqual(refresh_count, 0)
             self.assertEqual(requests["n"], 2 + GithubPuller.STALL_RETRIES)
-            self.assertFalse(g.get("issues_done"))
+            self.assertIsNone(g.get("issues_since"))  # 未走完不建水位线
             self.assertEqual(g.get("issues_cursor"), "C1")  # 停在本游标，续传不重复
 
     def test_graphql_stalled_cursor_recovers_on_retry(self):
@@ -434,7 +435,7 @@ class TestGithubConvert(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             src = make_source(repo="vllm-project/vllm-ascend", raw_dir=str(Path(td) / "raw"),
-                              fetch_comments=False)
+                              fetch_comments=False, fetch_timeline=False)
             puller = GithubPuller(src, PROJECT_ROOT)
             requests = {"n": 0}
 
@@ -457,10 +458,10 @@ class TestGithubConvert(unittest.TestCase):
             puller._graphql_request = flaky_request
             cp = {"issues": {}}
             g = {}
-            new_count, refresh_count, skip_count = puller._collect_graphql(cp, g, kind="issues")
+            new_count, refresh_count, skip_count = puller._walk_full_graphql(cp, g, "issues")
             self.assertEqual(new_count, 3)  # 1、2、3 全部入库
             self.assertEqual(requests["n"], 3)  # 首页 + 滑动页 + 重试恢复页
-            self.assertTrue(g["issues_done"])
+            self.assertEqual(g.get("issues_since"), "2026-01-01T00:00:00Z")
             self.assertEqual(g["issues_cursor"], "C2")
             self.assertEqual(sorted(cp["issues"]), ["1", "2", "3"])
 
@@ -544,7 +545,7 @@ class TestGithubConvert(unittest.TestCase):
             puller._get_timeline = lambda number: []  # timeline 采集不在本测范围（避免触网）
             cp = {"issues": {}}
             g = {}
-            new_count, refresh_count, skip_count = puller._collect_graphql(cp, g, kind="issues")
+            new_count, refresh_count, skip_count = puller._walk_full_graphql(cp, g, "issues")
             self.assertEqual(new_count, 1)
             self.assertEqual(refresh_count, 0)
             self.assertEqual(rest_calls, [])  # 评论全量走 GraphQL，REST 兜底零调用
@@ -852,7 +853,7 @@ class TestPageSizeConfig(unittest.TestCase):
                 return {"issues": {"totalCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": []}}
 
             puller._graphql_request = fake_request
-            puller._collect_graphql({"issues": {}}, {}, kind="issues", incremental=False)
+            puller._walk_full_graphql({"issues": {}}, {}, "issues")
             self.assertEqual(seen["first"], 25)
             self.assertEqual(seen["commentsFirst"], 10)
 
@@ -865,95 +866,72 @@ class TestPageSizeConfig(unittest.TestCase):
         self.assertEqual(puller.comments_page_size, 1)
 
 
-class TestPullIncremental(unittest.TestCase):
-    """pull 的 done 跳过 / --incremental 增量拉取（mock GraphQL，不触网）。"""
+class TestPullModes(unittest.TestCase):
+    """单入口拉取（2026-12）：水位线分派（缺失→全量建线 / 存在→窗口增量）、
+    窗口下界 / 断点续传 / 游标卡死 / REST 走查 / done 退役（全部 mock，不触网）。"""
 
-    def _make_puller(self, td: str, issues_done: bool = True):
+    def _make_puller(self, td: str, since: str | None = None,
+                     transport: str = "graphql", fetch_comments: bool = False):
         from vllm_kb.github_pull import GithubPuller
 
         src = make_source(token="fake-token",
                           raw_dir=f"{td}/raw", checkpoint_file=f"{td}/cp.json",
-                          fetch_comments=False, fetch_timeline=False)
+                          fetch_comments=fetch_comments, fetch_timeline=False)
+        src.incremental_transport = transport
         puller = GithubPuller(src, PROJECT_ROOT)
         puller._save_checkpoint({
-            "issues": {"1": {"fetched_at": "x", "comments": False}},
+            "issues": {"1": {"fetched_at": "x", "comments": False,
+                             "updated_at": "2025-01-01T00:00:00Z"}},
             "state": "all", "sort": "created", "direction": "desc",
-            "graphql": {"issues_done": issues_done, "prs_done": issues_done},
+            "graphql": ({"issues_since": since, "prs_since": since} if since else {}),
         })
         return puller
 
-    def test_pull_done_skips_with_message(self):
-        """done=True 默认跳过拉取（打印说明），不发起 GraphQL 请求。"""
+    @staticmethod
+    def _known_node(number=1, updated_at="2025-01-01T00:00:00Z"):
+        """已知条目节点：updatedAt 与 checkpoint 记录一致（不触发重拉）。"""
+        node = _node(number, created_at="2025-01-01T00:00:00Z")
+        node["updatedAt"] = updated_at
+        return node
+
+    # ---------- 水位线缺失 → 全量枚举建立水位线 ----------
+
+    def test_pull_no_watermark_runs_full_enumeration(self):
+        """水位线缺失（首次拉取/旧 checkpoint）→ 全量枚举（CREATED_AT desc），
+        干净走完自动建立水位线（2026-12：完成语义 = 水位线，不再用 done 旗标）。"""
         import tempfile
         from contextlib import redirect_stdout
         from io import StringIO
 
         with tempfile.TemporaryDirectory() as td:
-            puller = self._make_puller(td)
-            calls = []
-            puller._graphql_request = lambda *a, **k: calls.append(a) or {}
-            out = StringIO()
-            with redirect_stdout(out):
-                n = puller.pull()
-            self.assertEqual(n, 0)
-            self.assertEqual(calls, [])  # 未发起任何请求
-            self.assertIn("跳过", out.getvalue())
-            self.assertIn("--incremental", out.getvalue())
-
-    def test_pull_incremental_fetches_new_and_stops(self):
-        """--incremental：无历史窗口时从头拉，新编号落盘、已有跳过、连续 3 页无新增停止。"""
-        import tempfile
-        from contextlib import redirect_stdout
-        from io import StringIO
-
-        with tempfile.TemporaryDirectory() as td:
-            puller = self._make_puller(td)
-            issues_pages = iter([
-                # issues 第 1 页：新 issue 2、3（created desc 在前）+ 已有 1 跳过
-                {"issues": {"totalCount": 100,
+            puller = self._make_puller(td)  # 无水位线
+            pages = iter([
+                {"issues": {"totalCount": 250,
                             "pageInfo": {"hasNextPage": True, "endCursor": "C1"},
-                            "nodes": [_node(3), _node(2), _node(1)]}},
-                # issues 第 2/3/4 页：全是已有 1 → 连续无新增提前停止
-                {"issues": {"totalCount": 100,
-                            "pageInfo": {"hasNextPage": True, "endCursor": "C2"},
-                            "nodes": [_node(1)]}},
-                {"issues": {"totalCount": 100,
-                            "pageInfo": {"hasNextPage": True, "endCursor": "C3"},
-                            "nodes": [_node(1)]}},
-                {"issues": {"totalCount": 100,
-                            "pageInfo": {"hasNextPage": True, "endCursor": "C4"},
-                            "nodes": [_node(1)]}},
+                            "nodes": [_node(3), _node(2), self._known_node(1)]}},
+                {"issues": {"totalCount": 250,
+                            "pageInfo": {"hasNextPage": False, "endCursor": "C2"},
+                            "nodes": [_node(4)]}},
             ])
-            prs_pages = iter([
-                # prs 增量：空页（无新增，立即结束）
-                {"pullRequests": {"totalCount": 0,
-                                  "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
-                                  "nodes": []}},
-            ])
+            prs = iter([{"pullRequests": {"totalCount": 0,
+                                          "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                          "nodes": []}}])
 
             def fake_request(query, variables):
-                # 无历史窗口：issues 不带 filter（since=None）；增量排序 UPDATED_AT DESC
-                if "issues" in query:
-                    self.assertIsNone(variables["filter"])
                 self.assertEqual(variables["order"],
-                                 {"field": "UPDATED_AT", "direction": "DESC"})
-                return next(issues_pages) if "issues" in query else next(prs_pages)
+                                 {"field": "CREATED_AT", "direction": "DESC"})
+                return next(pages) if "issues" in query else next(prs)
 
             puller._graphql_request = fake_request
             with redirect_stdout(StringIO()):
-                n = puller.pull(incremental=True)
-            self.assertEqual(n, 2)  # 新增 2、3
-            self.assertTrue((Path(td) / "raw" / "issues" / "2.json").exists())
-            self.assertTrue((Path(td) / "raw" / "issues" / "3.json").exists())
+                n = puller.pull()
+            self.assertEqual(n, 3)  # 2、3、4 新增；1 已有跳过
             cp = puller._load_checkpoint()
-            self.assertIn("2", cp["issues"])
-            self.assertIn("3", cp["issues"])
-            self.assertTrue(cp["graphql"]["issues_done"])  # done 状态保持
-            # 窗口推进：记录本轮 max createdAt（_node 固定 createdAt=2026-01-01T00:00:00Z）
             self.assertEqual(cp["graphql"].get("issues_since"), "2026-01-01T00:00:00Z")
 
-    def test_pull_incremental_uses_time_window_since(self):
-        """--incremental 且已有 since：issues 带 filterBy.since 服务端过滤，PR 不带。"""
+    def test_pull_legacy_done_flag_ignored(self):
+        """done 旗标退役回归：旧 checkpoint 的 done=True 不再跳过拉取——
+        无水位线时照常全量枚举建立水位线（旧行为会打印"已拉取完成，跳过"）。"""
         import tempfile
         from contextlib import redirect_stdout
         from io import StringIO
@@ -961,340 +939,609 @@ class TestPullIncremental(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             puller = self._make_puller(td)
             cp = puller._load_checkpoint()
-            cp["graphql"]["issues_since"] = "2026-01-15T00:00:00Z"
-            cp["graphql"]["prs_since"] = "2026-01-20T00:00:00Z"
+            cp["graphql"]["issues_done"] = True
+            cp["graphql"]["prs_done"] = True
             puller._save_checkpoint(cp)
+            calls = {"issues": 0}
+            pages = iter([
+                {"issues": {"totalCount": 1,
+                            "pageInfo": {"hasNextPage": False, "endCursor": "C1"},
+                            "nodes": [self._known_node(1)]}},
+            ])
+            prs = iter([{"pullRequests": {"totalCount": 0,
+                                          "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                          "nodes": []}}])
+
+            def fake_request(query, variables):
+                if "issues" in query:
+                    calls["issues"] += 1
+                    return next(pages)
+                return next(prs)
+
+            puller._graphql_request = fake_request
+            with redirect_stdout(StringIO()):
+                n = puller.pull()
+            self.assertEqual(calls["issues"], 1, "done 旗标不得跳过拉取")
+            self.assertEqual(n, 0)  # 1 号已知未变化
+            cp = puller._load_checkpoint()
+            self.assertEqual(cp["graphql"].get("issues_since"), "2025-01-01T00:00:00Z")
+
+    # ---------- 窗口增量（graphql transport） ----------
+
+    def test_pull_window_with_watermark(self):
+        """有水位线 → 窗口增量：issues 带 filterBy.since（服务端过滤）、PRs 不带；
+        越过窗口下界即停；水位线推进到本轮 max updatedAt。"""
+        import tempfile
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as td:
+            puller = self._make_puller(td, since="2026-01-10T00:00:00Z")
             seen = {"issues": [], "prs": []}
+            pages = iter([
+                # issues 第 1 页：窗口内新条目
+                {"issues": {"totalCount": 1,
+                            "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
+                            "nodes": [_node(5, created_at="2026-02-01T00:00:00Z")]}},
+            ])
+            prs = iter([{"pullRequests": {"totalCount": 0,
+                                          "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                          "nodes": []}}])
 
             def fake_request(query, variables):
                 if "issues" in query:
                     seen["issues"].append(variables)
-                    return {"issues": {"totalCount": 0,
-                                       "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
-                                       "nodes": []}}
+                    return next(pages)
                 seen["prs"].append(variables)
-                return {"pullRequests": {"totalCount": 0,
-                                         "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
-                                         "nodes": []}}
+                return next(prs)
 
             puller._graphql_request = fake_request
             with redirect_stdout(StringIO()):
-                n = puller.pull(incremental=True)
-            self.assertEqual(n, 0)
-            # issues：filterBy.since 生效（服务端时间窗口）
-            self.assertEqual(seen["issues"][0]["filter"], {"since": "2026-01-15T00:00:00Z"})
-            self.assertEqual(seen["issues"][0]["order"],
-                             {"field": "UPDATED_AT", "direction": "DESC"})
-            # PR：连接无 filterBy 参数（不传 filter），排序 UPDATED_AT DESC
+                n = puller.pull()
+            self.assertEqual(n, 1)
+            self.assertEqual(seen["issues"][0]["filter"], {"since": "2026-01-10T00:00:00Z"})
             self.assertNotIn("filter", seen["prs"][0])
-            self.assertEqual(seen["prs"][0]["order"],
-                             {"field": "UPDATED_AT", "direction": "DESC"})
+            cp = puller._load_checkpoint()
+            self.assertEqual(cp["graphql"]["issues_since"], "2026-02-01T00:00:00Z")
+            self.assertEqual(cp["graphql"]["prs_since"], "2026-01-10T00:00:00Z")  # 无 PR 条目不动
 
-    def test_pull_incremental_window_advances_on_normal_completion(self):
-        """Bug B：已有 since 且正常翻完（hasNextPage=false）时窗口必须推进到本轮 max createdAt。"""
+    def test_pull_window_never_regresses(self):
+        """窗口只前进不后退：本轮条目 updatedAt 全部早于 since 时 since 不变。"""
         import tempfile
         from contextlib import redirect_stdout
         from io import StringIO
 
         with tempfile.TemporaryDirectory() as td:
-            puller = self._make_puller(td)
-            cp = puller._load_checkpoint()
-            cp["graphql"]["issues_since"] = "2026-01-10T00:00:00Z"
-            puller._save_checkpoint(cp)
+            puller = self._make_puller(td, since="2026-01-10T00:00:00Z")
+            pages = iter([
+                {"issues": {"totalCount": 1,
+                            "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
+                            "nodes": [self._known_node(1)]}},
+            ])
+            prs = iter([{"pullRequests": {"totalCount": 0,
+                                          "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                          "nodes": []}}])
 
             def fake_request(query, variables):
-                if "issues" in query:
-                    return {"issues": {"totalCount": 5,
-                                       "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
-                                       # 新条目（createdAt 2026-02-01 > since 2026-01-10）
-                                       "nodes": [_node(99, created_at="2026-02-01T00:00:00Z")]}}
-                return {"pullRequests": {"totalCount": 0,
-                                         "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
-                                         "nodes": []}}
+                return next(pages) if "issues" in query else next(prs)
 
             puller._graphql_request = fake_request
             with redirect_stdout(StringIO()):
-                n = puller.pull(incremental=True)
+                puller.pull()
+            cp = puller._load_checkpoint()
+            self.assertEqual(cp["graphql"]["issues_since"], "2026-01-10T00:00:00Z")
+
+    def test_pull_window_not_truncated_by_legacy_done(self):
+        """done 旗标退役回归：旧 checkpoint 的 done=True 不得把窗口走查截断在第 1 页
+        （2026-12 事故的主因——三页窗口必须全部走完，水位线才能推进）。"""
+        import tempfile
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as td:
+            puller = self._make_puller(td, since="2026-01-10T00:00:00Z")
+            cp = puller._load_checkpoint()
+            cp["graphql"]["issues_done"] = True
+            puller._save_checkpoint(cp)
+            calls = {"issues": 0}
+            pages = iter([
+                {"issues": {"totalCount": 3,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "I1"},
+                            "nodes": [_node(11, created_at="2026-02-01T00:00:00Z")]}},
+                {"issues": {"totalCount": 3,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "I2"},
+                            "nodes": [_node(12, created_at="2026-01-25T00:00:00Z")]}},
+                {"issues": {"totalCount": 3,
+                            "pageInfo": {"hasNextPage": False, "endCursor": "I3"},
+                            "nodes": [self._known_node(1)]}},
+            ])
+            prs = iter([{"pullRequests": {"totalCount": 0,
+                                          "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                          "nodes": []}}])
+
+            def fake_request(query, variables):
+                if "issues" in query:
+                    calls["issues"] += 1
+                    return next(pages)
+                return next(prs)
+
+            puller._graphql_request = fake_request
+            with redirect_stdout(StringIO()):
+                n = puller.pull()
+            self.assertEqual(calls["issues"], 3, "窗口走查被 done 旗标截断在第 1 页")
+            self.assertEqual(n, 2)  # 11、12 新增
+            cp = puller._load_checkpoint()
+            self.assertEqual(cp["graphql"]["issues_since"], "2026-02-01T00:00:00Z")
+
+    def test_pull_window_stops_at_boundary(self):
+        """窗口下界：本页最小 updatedAt < since → 越过即停（排序保证其后都在窗外），
+        水位线推进到本轮 max updatedAt。"""
+        import tempfile
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as td:
+            puller = self._make_puller(td, since="2026-01-10T00:00:00Z")
+            cp = puller._load_checkpoint()
+            # 已知条目 1 的 checkpoint updated_at 拨到窗内，使其与远端一致（不触发重拉）
+            cp["issues"]["1"]["updated_at"] = "2026-01-15T00:00:00Z"
+            puller._save_checkpoint(cp)
+            calls = {"issues": 0}
+            pages = iter([
+                {"issues": {"totalCount": 2,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "I1"},
+                            "nodes": [_node(5, created_at="2026-02-01T00:00:00Z"),
+                                      self._known_node(1, updated_at="2026-01-15T00:00:00Z")]}},
+                {"issues": {"totalCount": 2,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "I2"},
+                            "nodes": [self._known_node(2, updated_at="2026-01-02T00:00:00Z")]}},
+            ])
+            prs = iter([{"pullRequests": {"totalCount": 0,
+                                          "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                          "nodes": []}}])
+
+            def fake_request(query, variables):
+                if "issues" in query:
+                    calls["issues"] += 1
+                    return next(pages)
+                return next(prs)
+
+            puller._graphql_request = fake_request
+            with redirect_stdout(StringIO()):
+                n = puller.pull()
+            self.assertEqual(calls["issues"], 2, "越过窗口下界后应停止翻页")
+            # 5 号新增；2 号是边界页的窗外未知条目——节点循环不过滤（边界只决定何时
+            # 停），顺带捞回边界上的漏采条目，故计为新增
+            self.assertEqual(n, 2)
+            cp = puller._load_checkpoint()
+            self.assertEqual(cp["graphql"]["issues_since"], "2026-02-01T00:00:00Z")
+
+    def test_pull_window_resumes_from_checkpoint(self):
+        """断点续传（2026-12 新增）：checkpoint 记 (窗口起点, 游标)，中断后同窗口
+        从游标续拉，不再从窗口顶部重翻；走完清续传态并推进水位线。"""
+        import tempfile
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as td:
+            puller = self._make_puller(td, since="2026-01-10T00:00:00Z")
+            cp = puller._load_checkpoint()
+            cp["graphql"]["issues_window"] = {"since": "2026-01-10T00:00:00Z",
+                                              "cursor": "I1"}
+            puller._save_checkpoint(cp)
+            afters: list = []
+            pages = iter([
+                {"issues": {"totalCount": 2,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "I2"},
+                            "nodes": [_node(7, created_at="2026-01-20T00:00:00Z")]}},
+                {"issues": {"totalCount": 2,
+                            "pageInfo": {"hasNextPage": False, "endCursor": "I3"},
+                            "nodes": [self._known_node(1)]}},
+            ])
+            prs = iter([{"pullRequests": {"totalCount": 0,
+                                          "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                          "nodes": []}}])
+
+            def fake_request(query, variables):
+                if "issues" in query:
+                    afters.append(variables["after"])
+                    return next(pages)
+                return next(prs)
+
+            puller._graphql_request = fake_request
+            with redirect_stdout(StringIO()):
+                n = puller.pull()
+            self.assertEqual(afters[0], "I1", "应从窗口续传游标继续，而非从头重翻")
+            self.assertEqual(afters[1], "I2")
             self.assertEqual(n, 1)
             cp2 = puller._load_checkpoint()
-            # 窗口推进：max(旧 since, 本轮 max createdAt) = 2026-02-01
-            self.assertEqual(cp2["graphql"]["issues_since"], "2026-02-01T00:00:00Z")
+            self.assertIsNone(cp2["graphql"].get("issues_window"))  # 走完清续传态
+            self.assertEqual(cp2["graphql"]["issues_since"], "2026-01-20T00:00:00Z")
 
-    def test_pull_incremental_window_never_regresses(self):
-        """窗口只前进不后退：窗口内全是被更新的旧条目（createdAt < since）时 since 不变。"""
+    def test_pull_window_cursor_stuck_keeps_watermark(self):
+        """游标持续重复（窗口未走完）→ 水位线不推进、窗口续传态保留：
+        下次拉取同窗口从游标续拉（旧实现在此路径推进水位线，永久漏采）。"""
         import tempfile
         from contextlib import redirect_stdout
         from io import StringIO
 
         with tempfile.TemporaryDirectory() as td:
-            puller = self._make_puller(td)
-            cp = puller._load_checkpoint()
-            cp["graphql"]["issues_since"] = "2026-01-10T00:00:00Z"
-            puller._save_checkpoint(cp)
+            puller = self._make_puller(td, since="2026-01-10T00:00:00Z")
+            puller.STALL_RETRIES = 1
+            puller.STALL_RETRY_SECONDS = 0
+            responses = iter([
+                {"issues": {"totalCount": 10,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "C1"},
+                            "nodes": [_node(5, created_at="2026-01-20T00:00:00Z")]}},
+                {"issues": {"totalCount": 10,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "C1"},
+                            "nodes": [_node(5, created_at="2026-01-20T00:00:00Z")]}},
+                {"issues": {"totalCount": 10,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "C1"},
+                            "nodes": [_node(5, created_at="2026-01-20T00:00:00Z")]}},
+            ])
+            prs = iter([{"pullRequests": {"totalCount": 0,
+                                          "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                          "nodes": []}}])
 
             def fake_request(query, variables):
                 if "issues" in query:
-                    return {"issues": {"totalCount": 5,
-                                       "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
-                                       # 只有 createdAt 比 since 更早的条目（被更新过，进来跳过）
-                                       "nodes": [_node(5, created_at="2026-01-01T00:00:00Z")]}}
-                return {"pullRequests": {"totalCount": 0,
-                                         "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
-                                         "nodes": []}}
+                    return next(responses)
+                return next(prs)
 
             puller._graphql_request = fake_request
             with redirect_stdout(StringIO()):
-                n = puller.pull(incremental=True)
-            self.assertEqual(n, 1)  # 5 号是新的（cp 里没有），仍入库
+                puller.pull()
             cp2 = puller._load_checkpoint()
-            # 本轮 max createdAt（2026-01-01）< 旧 since（2026-01-10）→ 窗口不能回退
-            self.assertEqual(cp2["graphql"]["issues_since"], "2026-01-10T00:00:00Z")
+            self.assertEqual(cp2["graphql"]["issues_since"], "2026-01-10T00:00:00Z",
+                             "游标卡死（窗口未走完）不得推进水位线")
+            self.assertEqual(cp2["graphql"].get("issues_window", {}).get("cursor"), "C1",
+                             "窗口续传态应保留")
 
-    def test_pull_incremental_resets_stale_last_cursor(self):
-        """Bug A：增量从头拉时清掉残留 last_cursor——否则第一页 endCursor 恰好等于
-        上次中断时的游标会被误判"卡住"整轮放弃（第一页不触发停滞检测）。"""
+    def test_pull_window_since_override(self):
+        """--since 显式覆盖窗口起点（水位线修复入口）：filter 用覆盖值；
+        完成后水位线按本轮 max updatedAt 前进（单调：max(被污染旧值, 本轮)）。"""
         import tempfile
         from contextlib import redirect_stdout
         from io import StringIO
 
         with tempfile.TemporaryDirectory() as td:
-            puller = self._make_puller(td)
-            cp = puller._load_checkpoint()
-            # 模拟上次断点续传中断：last_cursor 恰好等于本次第一页 endCursor
-            cp["graphql"]["issues_last_cursor"] = "C1"
-            puller._save_checkpoint(cp)
-            calls = []
+            puller = self._make_puller(td, since="2026-12-03T00:00:00Z")  # 已被污染
+            seen = []
+            pages = iter([
+                {"issues": {"totalCount": 2,
+                            "pageInfo": {"hasNextPage": True, "endCursor": "I1"},
+                            "nodes": [(lambda n: (n.update({"updatedAt": "2026-12-10T00:00:00Z"}),
+                                                  n)[1])(_node(24300, created_at="2026-11-30T00:00:00Z"))]}},
+                {"issues": {"totalCount": 2,
+                            "pageInfo": {"hasNextPage": False, "endCursor": "I2"},
+                            "nodes": [_node(20115, created_at="2026-10-28T00:00:00Z")]}},
+            ])
+            prs = iter([{"pullRequests": {"totalCount": 0,
+                                          "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                          "nodes": []}}])
 
             def fake_request(query, variables):
                 if "issues" in query:
-                    calls.append(1)
-                    return {"issues": {"totalCount": 10,
-                                       "pageInfo": {"hasNextPage": False, "endCursor": "C1"},
-                                       "nodes": [_node(7)]}}
-                return {"pullRequests": {"totalCount": 0,
-                                         "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
-                                         "nodes": []}}
+                    seen.append(variables.get("filter"))
+                    return next(pages)
+                return next(prs)
 
             puller._graphql_request = fake_request
             with redirect_stdout(StringIO()):
-                n = puller.pull(incremental=True)
-            self.assertEqual(n, 1)  # 7 号正常入库，未被误判停滞
-            self.assertEqual(len(calls), 1)  # 只发一次请求（无停滞重试）
-            self.assertTrue((Path(td) / "raw" / "issues" / "7.json").exists())
+                puller.pull(since="2026-08-20T00:00:00Z")
+            self.assertEqual(seen[0], {"since": "2026-08-20T00:00:00Z"})
+            cp2 = puller._load_checkpoint()
+            self.assertIn("20115", cp2["issues"], "黑洞条目被补采")
+            self.assertEqual(cp2["graphql"]["issues_since"], "2026-12-10T00:00:00Z")
 
-    # ---------- 状态同步：已拉条目远端 updatedAt 更新（如 open→closed）时重拉 ----------
+    # ---------- REST 走查（incremental_transport=rest，issues+PRs 统一端点） ----------
 
-    def _closed_node(self, number, updated_at, created_at="2025-06-01T00:00:00Z"):
-        """已关闭的 GraphQL issue 节点（updatedAt 晚于 createdAt，模拟 close 事件）。"""
-        node = _node(number, created_at=created_at)
-        node.update({
-            "updatedAt": updated_at,
-            "state": "CLOSED",
-            "closedAt": updated_at,
-            "title": f"[Bug]: issue {number} closed",
-        })
-        return node
+    def test_pull_window_rest_transport(self):
+        """REST 走查：/issues 列表（服务端 since 过滤）枚举候选，新增条目逐条完整
+        获取（issue → /issues/{n}）；干净走完时两类水位线同步推进。"""
+        import tempfile
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest import mock
 
-    def test_pull_incremental_refreshes_updated_item(self):
-        """已拉条目远端 updatedAt 更新（open→closed）：增量窗口内重拉覆盖 raw，
+        import requests
+
+        with tempfile.TemporaryDirectory() as td:
+            puller = self._make_puller(td, since="2026-01-10T00:00:00Z", transport="rest")
+
+            class _Resp:
+                def __init__(self, payload, links=None):
+                    self._payload = payload
+                    self.links = links or {}
+                    self.status_code = 200
+
+                def json(self):
+                    return self._payload
+
+            list_item = {"number": 21, "title": "t", "body": "b", "state": "open",
+                         "created_at": "2026-02-01T00:00:00Z",
+                         "updated_at": "2026-02-01T00:00:00Z", "labels": [],
+                         "html_url": "https://github.com/x/issues/21"}
+            detail = dict(list_item)
+            known_list = {"number": 1, "title": "t", "body": "b", "state": "open",
+                          "created_at": "2025-01-01T00:00:00Z",
+                          "updated_at": "2025-01-01T00:00:00Z", "labels": []}
+
+            def fake_get(url, params=None):
+                if params and "since" in params:  # 列表页（服务端过滤）
+                    self.assertEqual(params["sort"], "updated")
+                    self.assertEqual(params["direction"], "desc")
+                    return _Resp([list_item, known_list])
+                if url.endswith("/pulls/21"):
+                    raise requests.HTTPError("404", response=mock.Mock(status_code=404))
+                if url.endswith("/issues/21"):
+                    return _Resp(detail)
+                raise AssertionError(f"unexpected url: {url}")
+
+            puller._get = fake_get
+            with redirect_stdout(StringIO()):
+                n = puller.pull()
+            self.assertEqual(n, 1)  # 21 号新增；1 号未变化跳过
+            cp = puller._load_checkpoint()
+            self.assertIn("21", cp["issues"])
+            # REST 一条走查覆盖两类：两类水位线同步推进
+            self.assertEqual(cp["graphql"]["issues_since"], "2026-02-01T00:00:00Z")
+            self.assertEqual(cp["graphql"]["prs_since"], "2026-02-01T00:00:00Z")
+            self.assertIsNone(cp["graphql"].get("rest_window"))  # 走完清续传态
+
+    def test_pull_rest_resumes_from_checkpoint(self):
+        """REST 走查断点续传：checkpoint 记 (窗口起点, 页码)，中断后从页码续拉。"""
+        import tempfile
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as td:
+            puller = self._make_puller(td, since="2026-01-10T00:00:00Z", transport="rest")
+            cp = puller._load_checkpoint()
+            cp["graphql"]["rest_window"] = {"since": "2026-01-10T00:00:00Z", "page": 2}
+            puller._save_checkpoint(cp)
+
+            class _Resp:
+                def __init__(self, payload, links=None):
+                    self._payload = payload
+                    self.links = links or {}
+                    self.status_code = 200
+
+                def json(self):
+                    return self._payload
+
+            seen_pages = []
+
+            def fake_get(url, params=None):
+                if params and "since" in params:
+                    seen_pages.append(params["page"])
+                    # 第 2 页为空 → 窗口走完
+                    return _Resp([])
+                raise AssertionError(f"unexpected url: {url}")
+
+            puller._get = fake_get
+            with redirect_stdout(StringIO()):
+                puller.pull()
+            self.assertEqual(seen_pages, [2], "应从续传页码继续，而非第 1 页重翻")
+            cp2 = puller._load_checkpoint()
+            self.assertIsNone(cp2["graphql"].get("rest_window"))
+
+    # ---------- 状态同步（refresh：远端 updatedAt 变化 → 重拉覆盖） ----------
+
+    def test_pull_refreshes_updated_item(self):
+        """已拉条目远端 updatedAt 更新（open→closed）：窗口内重拉覆盖 raw，
         checkpoint 更新时间戳；计数计入"重拉"而非"新增"。"""
         import tempfile
         from contextlib import redirect_stdout
         from io import StringIO
+        import json
 
         with tempfile.TemporaryDirectory() as td:
-            puller = self._make_puller(td)
+            puller = self._make_puller(td, since="2025-06-01T00:00:00Z")
             cp = puller._load_checkpoint()
             cp["issues"]["1"] = {"fetched_at": "x", "comments": False,
                                  "updated_at": "2025-07-01T00:00:00Z"}  # 上次拉取时还是 open
-            cp["graphql"]["issues_since"] = "2025-06-01T00:00:00Z"
             puller._save_checkpoint(cp)
-            # 旧快照：open 状态
             (Path(td) / "raw" / "issues").mkdir(parents=True)
             (Path(td) / "raw" / "issues" / "1.json").write_text(
                 json.dumps({"number": 1, "state": "open", "title": "old"}), encoding="utf-8")
 
-            # 远端已关闭：updatedAt 推进
-            closed = self._closed_node(1, updated_at="2025-08-10T00:00:00Z")
+            closed = self._known_node(1, updated_at="2025-08-10T00:00:00Z")
+            closed.update({"state": "CLOSED", "closedAt": "2025-08-10T00:00:00Z",
+                           "title": "[Bug]: issue 1 closed"})
+            pages = iter([
+                {"issues": {"totalCount": 1,
+                                            "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
+                                            "nodes": [closed]}},
+                ])
+            prs = iter([
+{"pullRequests": {"totalCount": 0,
+                                              "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                              "nodes": []}},
+            ])
 
             def fake_request(query, variables):
                 if "issues" in query:
                     self.assertEqual(variables["filter"], {"since": "2025-06-01T00:00:00Z"})
-                    return {"issues": {"totalCount": 1,
-                                       "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
-                                       "nodes": [closed]}}
-                return {"pullRequests": {"totalCount": 0,
-                                         "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
-                                         "nodes": []}}
+                    return next(pages)
+                return next(prs)
 
             puller._graphql_request = fake_request
             with redirect_stdout(StringIO()):
-                n = puller.pull(incremental=True)
+                n = puller.pull()
             self.assertEqual(n, 1)  # pull 返回值 = 新增 + 重拉
             raw = json.loads((Path(td) / "raw" / "issues" / "1.json").read_text(encoding="utf-8"))
-            self.assertEqual(raw["state"], "closed")  # 状态已同步
-            self.assertEqual(raw["updated_at"], "2025-08-10T00:00:00Z")
+            self.assertEqual(raw["state"], "closed")
             cp2 = puller._load_checkpoint()
             self.assertEqual(cp2["issues"]["1"]["updated_at"], "2025-08-10T00:00:00Z")
             self.assertEqual(len(cp2["issues"]), 1)  # 编号数不变（重拉不新增）
 
-    def test_pull_incremental_refresh_refetches_comments(self):
+    def test_pull_refresh_refetches_comments(self):
         """重拉时评论一并重取（条目有更新，可能有新评论）。"""
         import tempfile
         from contextlib import redirect_stdout
         from io import StringIO
+        import json
 
         with tempfile.TemporaryDirectory() as td:
-            src = make_source(token="fake-token",
-                              raw_dir=f"{td}/raw", checkpoint_file=f"{td}/cp.json",
-                              fetch_comments=True)
-            puller = GithubPuller(src, PROJECT_ROOT)
-            puller._save_checkpoint({
-                "issues": {"1": {"fetched_at": "x", "comments": True,
-                                 "updated_at": "2025-07-01T00:00:00Z"}},
-                "state": "all", "sort": "created", "direction": "desc",
-                "graphql": {"issues_done": True, "prs_done": True,
-                            "issues_since": "2025-06-01T00:00:00Z"},
-            })
-            # 旧评论
+            puller = self._make_puller(td, since="2025-06-01T00:00:00Z", fetch_comments=True)
+            cp = puller._load_checkpoint()
+            cp["issues"]["1"] = {"fetched_at": "x", "comments": True,
+                                 "updated_at": "2025-07-01T00:00:00Z"}
+            puller._save_checkpoint(cp)
             (Path(td) / "raw" / "comments").mkdir(parents=True)
             (Path(td) / "raw" / "comments" / "1.json").write_text(
                 json.dumps([{"user": {"login": "a"}, "created_at": "2025-07-01T00:00:00Z", "body": "old"}]),
                 encoding="utf-8")
 
-            closed = self._closed_node(1, updated_at="2025-08-10T00:00:00Z")
+            closed = self._known_node(1, updated_at="2025-08-10T00:00:00Z")
             closed["comments"] = {
                 "pageInfo": {"hasNextPage": False},
-                "nodes": [{"author": {"login": "bob"}, "createdAt": "2025-08-09T00:00:00Z",
-                           "body": "fixed by #999"}],
+                "nodes": [{"author": {"login": "bob"}, "createdAt": "2025-08-09T00:00:00Z", "body": "fixed by #999"}],
             }
+            pages = iter([
+                {"issues": {"totalCount": 1,
+                                            "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
+                                            "nodes": [closed]}},
+                ])
+            prs = iter([
+{"pullRequests": {"totalCount": 0,
+                                              "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                              "nodes": []}},
+            ])
 
             def fake_request(query, variables):
-                if "issues" in query:
-                    return {"issues": {"totalCount": 1,
-                                       "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
-                                       "nodes": [closed]}}
-                return {"pullRequests": {"totalCount": 0,
-                                         "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
-                                         "nodes": []}}
+                return next(pages) if "issues" in query else next(prs)
 
             puller._graphql_request = fake_request
-            puller._get_timeline = lambda number: []  # timeline 采集不在本测范围（避免触网）
             with redirect_stdout(StringIO()):
-                n = puller.pull(incremental=True)
+                n = puller.pull()
             self.assertEqual(n, 1)
             comments = json.loads((Path(td) / "raw" / "comments" / "1.json").read_text(encoding="utf-8"))
-            self.assertEqual(comments[0]["body"], "fixed by #999")  # 评论已覆盖
+            self.assertEqual(comments[0]["body"], "fixed by #999")
 
-    def test_pull_incremental_skips_unchanged_item(self):
-        """已拉条目远端 updatedAt 未变：增量窗口内跳过，不重写 raw、不更新时间戳。"""
+    def test_pull_skips_unchanged_item(self):
+        """已拉条目远端 updatedAt 未变：窗口内跳过，不重写 raw、不更新时间戳。"""
         import tempfile
         from contextlib import redirect_stdout
         from io import StringIO
+        import json
 
         with tempfile.TemporaryDirectory() as td:
-            puller = self._make_puller(td)
-            cp = puller._load_checkpoint()
-            cp["issues"]["1"] = {"fetched_at": "x", "comments": False,
-                                 "updated_at": "2025-07-01T00:00:00Z"}
-            cp["graphql"]["issues_since"] = "2025-06-01T00:00:00Z"
-            puller._save_checkpoint(cp)
+            puller = self._make_puller(td, since="2025-06-01T00:00:00Z")
             (Path(td) / "raw" / "issues").mkdir(parents=True)
             (Path(td) / "raw" / "issues" / "1.json").write_text(
                 json.dumps({"number": 1, "state": "open", "title": "old"}), encoding="utf-8")
-
-            # 远端 updatedAt 与 checkpoint 相同 → 未变化
-            node = _node(1, created_at="2025-06-01T00:00:00Z")
-            node["updatedAt"] = "2025-07-01T00:00:00Z"
+            pages = iter([
+                {"issues": {"totalCount": 1,
+                                            "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
+                                            "nodes": [self._known_node(1)]}},
+                ])
+            prs = iter([
+{"pullRequests": {"totalCount": 0,
+                                              "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                              "nodes": []}},
+            ])
 
             def fake_request(query, variables):
-                if "issues" in query:
-                    return {"issues": {"totalCount": 1,
-                                       "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
-                                       "nodes": [node]}}
-                return {"pullRequests": {"totalCount": 0,
-                                         "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
-                                         "nodes": []}}
+                return next(pages) if "issues" in query else next(prs)
 
             puller._graphql_request = fake_request
             with redirect_stdout(StringIO()):
-                n = puller.pull(incremental=True)
+                n = puller.pull()
             self.assertEqual(n, 0)
             raw = json.loads((Path(td) / "raw" / "issues" / "1.json").read_text(encoding="utf-8"))
             self.assertEqual(raw["state"], "open")  # raw 未被覆盖
             cp2 = puller._load_checkpoint()
-            self.assertEqual(cp2["issues"]["1"]["updated_at"], "2025-07-01T00:00:00Z")
+            self.assertEqual(cp2["issues"]["1"]["updated_at"], "2025-01-01T00:00:00Z")
 
-    def test_pull_incremental_legacy_item_refreshes_in_window_only(self):
-        """旧 checkpoint（无 updated_at）：since 有界窗口内重拉一次补记时间戳——
+    def test_pull_legacy_item_refreshes_in_window_only(self):
+        """旧 checkpoint（无 updated_at）：有水位线窗口内重拉一次补记时间戳——
         条目能进窗口说明最近有更新（如 open→closed）。"""
         import tempfile
         from contextlib import redirect_stdout
         from io import StringIO
+        import json
 
         with tempfile.TemporaryDirectory() as td:
-            puller = self._make_puller(td)
-            cp = puller._load_checkpoint()
+            puller = self._make_puller(td, since="2025-06-01T00:00:00Z")
             # 旧格式：只有 fetched_at/comments，无 updated_at
-            cp["graphql"]["issues_since"] = "2025-06-01T00:00:00Z"
+            cp = puller._load_checkpoint()
+            cp["issues"]["1"] = {"fetched_at": "x", "comments": False}
             puller._save_checkpoint(cp)
             (Path(td) / "raw" / "issues").mkdir(parents=True)
             (Path(td) / "raw" / "issues" / "1.json").write_text(
                 json.dumps({"number": 1, "state": "open", "title": "old"}), encoding="utf-8")
 
-            closed = self._closed_node(1, updated_at="2025-08-10T00:00:00Z")
+            closed = self._known_node(1, updated_at="2025-08-10T00:00:00Z")
+            closed.update({"state": "CLOSED", "closedAt": "2025-08-10T00:00:00Z"})
+            pages = iter([
+                {"issues": {"totalCount": 1,
+                                            "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
+                                            "nodes": [closed]}},
+                ])
+            prs = iter([
+{"pullRequests": {"totalCount": 0,
+                                              "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                              "nodes": []}},
+            ])
 
             def fake_request(query, variables):
-                if "issues" in query:
-                    return {"issues": {"totalCount": 1,
-                                       "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
-                                       "nodes": [closed]}}
-                return {"pullRequests": {"totalCount": 0,
-                                         "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
-                                         "nodes": []}}
+                return next(pages) if "issues" in query else next(prs)
 
             puller._graphql_request = fake_request
             with redirect_stdout(StringIO()):
-                n = puller.pull(incremental=True)
+                n = puller.pull()
             self.assertEqual(n, 1)  # 重拉一次
             raw = json.loads((Path(td) / "raw" / "issues" / "1.json").read_text(encoding="utf-8"))
             self.assertEqual(raw["state"], "closed")
             cp2 = puller._load_checkpoint()
-            self.assertEqual(cp2["issues"]["1"]["updated_at"], "2025-08-10T00:00:00Z")  # 已补记
+            self.assertEqual(cp2["issues"]["1"]["updated_at"], "2025-08-10T00:00:00Z")
 
-    def test_pull_incremental_legacy_item_skipped_without_since(self):
-        """旧 checkpoint 且无 since（升级后首轮增量全扫）：已有条目跳过，
+    def test_pull_legacy_item_skipped_without_watermark(self):
+        """旧 checkpoint 且无水位线（升级后首轮）：全量枚举时已有条目跳过，
         避免把整库误当"已变化"重拉一遍（防升级后整库重扫）。"""
         import tempfile
         from contextlib import redirect_stdout
         from io import StringIO
+        import json
 
         with tempfile.TemporaryDirectory() as td:
-            puller = self._make_puller(td)
-            # 无 issues_since：首轮增量从头枚举
+            puller = self._make_puller(td)  # 无水位线
+            # 旧格式 checkpoint：只有 fetched_at，无 updated_at（本用例的前提）
+            cp = puller._load_checkpoint()
+            cp["issues"]["1"] = {"fetched_at": "x", "comments": False}
+            puller._save_checkpoint(cp)
             (Path(td) / "raw" / "issues").mkdir(parents=True)
             (Path(td) / "raw" / "issues" / "1.json").write_text(
                 json.dumps({"number": 1, "state": "open", "title": "old"}), encoding="utf-8")
 
-            closed = self._closed_node(1, updated_at="2025-08-10T00:00:00Z")
+            closed = self._known_node(1, updated_at="2025-08-10T00:00:00Z")
+            closed.update({"state": "CLOSED", "closedAt": "2025-08-10T00:00:00Z"})
+            pages = iter([
+                {"issues": {"totalCount": 1,
+                                            "pageInfo": {"hasNextPage": False, "endCursor": "C1"},
+                                            "nodes": [closed]}},
+                ])
+            prs = iter([
+{"pullRequests": {"totalCount": 0,
+                                              "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
+                                              "nodes": []}},
+            ])
 
             def fake_request(query, variables):
-                if "issues" in query:
-                    return {"issues": {"totalCount": 1,
-                                       "pageInfo": {"hasNextPage": False, "endCursor": "I1"},
-                                       "nodes": [closed]}}
-                return {"pullRequests": {"totalCount": 0,
-                                         "pageInfo": {"hasNextPage": False, "endCursor": "P1"},
-                                         "nodes": []}}
+                return next(pages) if "issues" in query else next(prs)
 
             puller._graphql_request = fake_request
             with redirect_stdout(StringIO()):
-                n = puller.pull(incremental=True)
+                n = puller.pull()
             self.assertEqual(n, 0)  # 旧条目未重拉
             raw = json.loads((Path(td) / "raw" / "issues" / "1.json").read_text(encoding="utf-8"))
             self.assertEqual(raw["state"], "open")  # raw 保持原样
             cp2 = puller._load_checkpoint()
             self.assertNotIn("updated_at", cp2["issues"]["1"])  # 未补记时间戳
+            self.assertEqual(cp2["graphql"].get("issues_since"), "2025-08-10T00:00:00Z")
 
 
 class TestPullMissing(unittest.TestCase):
@@ -1347,8 +1594,9 @@ class TestPullMissing(unittest.TestCase):
             self.assertFalse((Path(td) / "raw" / "issues" / "2.json").exists())  # 未重复拉
             cp = puller._load_checkpoint()
             self.assertIn("3", cp["issues"])
-            # 补差不推进时间窗（与 --incremental 无关）
-            self.assertNotIn("issues_since", cp["graphql"])
+            # 补差完整走完（hasNextPage=False）同样建立水位线（等效一次全量走窗，
+            # 2026-12 水位线语义统一：max updatedAt；旧断言"不推进"已随语义更新）
+            self.assertEqual(cp["graphql"].get("issues_since"), "2026-01-01T00:00:00Z")
 
     def test_pull_missing_prs_also_enumerated(self):
         """补差同时枚举 issues 与 prs（done=True 时两者都强制拉）。"""

@@ -109,6 +109,14 @@ class GithubPuller:
         # 中途改这个值不会让 checkpoint 失效）。
         self.page_size = max(1, min(100, int(source.get("graphql_page_size", 100))))
         self.comments_page_size = max(1, min(100, int(source.get("comments_page_size", 100))))
+        # 增量窗口传输（rest 默认：issues+PRs 服务端过滤、候选枚举轻量、只有新增/重拉
+        # 条目才逐条完整获取；graphql：内联评论大页——大窗口补采可切它减少 REST 配额消耗）：
+        self.incremental_transport = str(
+            source.get("incremental_transport", "rest") or "rest").lower()
+        if self.incremental_transport not in ("rest", "graphql"):
+            print(f"[github:{self.id}] incremental_transport={self.incremental_transport!r} "
+                  f"非法（rest|graphql），按 rest 处理")
+            self.incremental_transport = "rest"
         self.raw_dir = project_root / source.get("raw_dir", f"data/raw/{source.id}")
         self.checkpoint_path = project_root / source.get(
             "checkpoint_file", f"data/checkpoints/{source.id}.json"
@@ -487,301 +495,470 @@ class GithubPuller:
             return bool(since)
         return bool(server_updated) and server_updated > fetched_updated
 
-    def _collect_graphql(self, cp: dict, g: dict, kind: str, incremental: bool = False,
-                         missing: bool = False) -> tuple[int, int]:
-        """按游标枚举一类集合（issues/prs），落原始 JSON + checkpoint。
+    # ---------------- 拉取：单入口 + 三种走查（2026-12 单入口收敛） ----------------
+    #
+    # 范围判断只依赖一个状态变量：水位线 {kind}_since（= 上次干净走完记录的
+    # max updatedAt）。水位线存在 → 时间窗增量（开销与"离上次同步的更新量"成正比）；
+    # 缺失 → 全量枚举建立水位线（首建/检查点重建，CREATED_AT 游标断点续传）。
+    # 旧 done 旗标退役——它与水位线重复表达"完成"，曾因错位把增量截断在第 1 页
+    # （2026-12 事故）；checkpoint 里的历史 done 键读取时忽略、不再写入。
+    #
+    # 修复动词不走范围判断：missing = raw∪checkpoint 对账审计（补历史漏采）；
+    # numbers = REST 定向补拉。两者保留显式入口。
 
-        返回 (本轮新增编号, 本轮重拉已有编号, 本轮跳过)。进度行带 totalCount 完成度与新增/跳过计数。
+    def _pull_kind(self, cp: dict, g: dict, kind: str, since: str | None,
+                   missing: bool) -> tuple[int, int, int]:
+        """单类条目的范围分派：missing 审计 > 增量窗口（水位线或 since 显式给出）>
+        全量初始化（建立水位线）。
 
-        **增量模式**（incremental=True，由 --incremental 触发）：
-        - 窗口起点 = checkpoint 的 `{kind}_since`（上次增量看到的 max createdAt，
-          updatedAt ≥ since 的新条目必在窗口内——新增的 updatedAt=createdAt 天然满足；
-          被更新过的旧条目也会进入窗口，靠已拉编号跳过，无副作用）；
-        - 无 since（首次增量 / 旧 checkpoint）→ 从头枚举（created desc），兼容旧行为；
-        - 排序 UPDATED_AT DESC：新更新在前，翻过有更新的区域后**连续 3 页无新增
-          即提前停止**——增量翻页数与"自上次以来有更新的条目数"成正比，
-          不再全量扫描（issues 同时带 filterBy.since 服务端过滤）。
-        默认（incremental=False）：从 checkpoint 游标续拉（断点续传，created desc 不变），
-        done 后由 pull() 跳过（不重复拉取）。
-
-        **补差模式**（missing=True，由 --pull-missing 触发）：从头枚举（created desc，
-        清游标），跳过基准 = **raw 目录已有编号 ∪ checkpoint 编号**——只拉缺失条目
-        （补历史旧条目），翻到最新（hasNextPage=False）后置 done；不推进增量时间窗口。
-
-        游标异常（endCursor 与上一页相同，活跃仓库分页窗口滑动所致）先自动重试
-        STALL_RETRIES 次；仍重复则保留已拉数据 + checkpoint 并跳过本 kind（不中断全流程），
-        下次运行从 checkpoint 续传。
-        """
-        is_pr = kind == "prs"
-        query = self._PRS_QUERY if is_pr else self._ISSUES_QUERY
-        cursor = g.get(f"{kind}_cursor")
-        states = self._graphql_states(self.issue_state, is_pr)
-        owner, repo = self.repo.split("/", 1)
-        new_count = 0  # 本轮真正新增的编号
-        refresh_count = 0  # 本轮重拉的已有编号（远端 updatedAt 已变化，如 open→closed）
-        skip_count = 0
-        pages = 0
-        total = 0
-        # 增量窗口跟踪：本轮看到的 max createdAt（窗口只前进不后退——
-        # 若窗口内全是被更新的旧条目，其 createdAt 可能比 since 更早，不能回退窗口）
-        max_created: str | None = g.get(f"{kind}_since")
-        since: str | None = None
-        # 增量/补差均从头枚举：游标序列与上次断点续传无关，清掉残留 last_cursor，
-        # 否则第一页 endCursor 若恰好等于上次中断时的游标会被误判"卡住"整轮放弃。
-        if incremental or missing:
-            cursor = None
-            g.pop(f"{kind}_last_cursor", None)
-        if incremental:
-            since = g.get(f"{kind}_since") or None
-            if since:
-                print(f"[github:{self.id}] {kind} 增量拉取（--incremental：时间窗口 "
-                      f"since={since}，UPDATED_AT DESC，连续 3 页无新增停止）", flush=True)
-            else:
-                print(f"[github:{self.id}] {kind} 增量拉取（--incremental：无历史窗口，"
-                      f"从头枚举，连续 3 页无新增停止）", flush=True)
-        elif missing:
-            print(f"[github:{self.id}] {kind} 补差拉取（--pull-missing：从头枚举，"
-                  f"跳过 raw/checkpoint 已有编号，只拉缺失）", flush=True)
-        stale_pages = 0
-        # 本类已收集数 = 原始目录里的条目数（跨 REST/GraphQL 累计）
-        raw_kind_dir = self.raw_dir / kind
-        collected_kind = len(list(raw_kind_dir.glob("*.json"))) if raw_kind_dir.exists() else 0
-        # 补差模式：已拉集合 = raw 目录已有编号 ∪ checkpoint 编号（跳过基准以 raw 为准）
-        known: set[str] | None = None
+        REST 走查一条端点同时覆盖 issues 与 PRs——transport=rest 时只在 issues
+        类执行一次（prs 类返回零计数），避免同类条目被第二遍重扫。"""
         if missing:
-            known = {p.stem for p in raw_kind_dir.glob("*.json")} | set(cp["issues"])
-        while True:
-            if self.max_issues and len(cp["issues"]) >= self.max_issues:
-                break
-            variables = {
-                "owner": owner, "repo": repo, "states": states, "after": cursor,
-                "withComments": self.fetch_comments,
-                # 分页大小（弱网可调小：单页变小 → 单次传输不易被掐，代价是请求数变多）
-                "first": self.page_size, "commentsFirst": self.comments_page_size,
-                # 增量按更新时间排序（新更新在前，提前停止）；断点续传保持创建时间
-                # 排序不变（checkpoint 游标兼容）。
-                "order": {"field": "UPDATED_AT" if incremental else "CREATED_AT",
-                          "direction": "DESC"},
-            }
-            if not is_pr:
-                # issues 支持服务端时间过滤（filterBy.since 语义 = updatedAt ≥ T）
-                variables["filter"] = {"since": since} if since else None
-            data = self._graphql_request(query, variables)
-            collection = data["pullRequests" if is_pr else "issues"]
-            total = collection.get("totalCount") or 0
-            pinfo = collection["pageInfo"]
-            # 游标前进检查：endCursor 与上一页相同。活跃仓库分页期间新条目持续创建
-            # （created desc 排序窗口滑动），GitHub GraphQL 可能返回与上一页相同的
-            # endCursor —— 属已知行为，不是死循环。先按相同 after 重试恢复；
-            # 重试仍重复则保留已拉数据、保存 checkpoint，本轮跳过该 kind（不中断其他
-            # 采集），下次运行自动从 checkpoint 续传。
-            if pinfo.get("endCursor") and pinfo["endCursor"] == g.get(f"{kind}_last_cursor"):
-                recovered = False
-                for attempt in range(self.STALL_RETRIES):
-                    print(f"[github:{self.id}] {kind} 游标未前进（endCursor 重复），"
-                          f"第 {attempt + 1}/{self.STALL_RETRIES} 次重试同一游标 ...", flush=True)
-                    time.sleep(self.STALL_RETRY_SECONDS)
-                    data = self._graphql_request(query, variables)
-                    collection = data["pullRequests" if is_pr else "issues"]
-                    pinfo = collection["pageInfo"]
-                    if not pinfo.get("endCursor") or pinfo["endCursor"] != g.get(f"{kind}_last_cursor"):
-                        recovered = True
-                        break
-                if not recovered:
-                    if incremental and max_created:
-                        g[f"{kind}_since"] = max_created  # 窗口推进不丢失
-                    print(f"[github:{self.id}] {kind} 游标持续重复（分页窗口滑动未恢复），"
-                          f"保留已拉数据并保存 checkpoint，本轮跳过 {kind} 继续其他采集；"
-                          f"下次运行自动从 checkpoint 续传。若持续卡住，可删除 checkpoint 全量重拉。",
-                          flush=True)
-                    self._save_checkpoint(cp)
+            return self._walk_full_graphql(cp, g, kind, missing=True)
+        wm = since or g.get(f"{kind}_since")
+        if wm:
+            if self.incremental_transport == "rest":
+                if kind == "prs":
+                    return 0, 0, 0  # 已由 issues 类的 REST 走查一并覆盖
+                return self._walk_window_rest(cp, g, wm)
+            return self._walk_window_graphql(cp, g, kind, wm)
+        return self._walk_full_graphql(cp, g, kind)
+
+    def _graphql_page(self, query: str, variables: dict, g: dict, kind: str):
+        """请求一页 GraphQL。endCursor 与上一页重复（活跃仓库分页窗口滑动，GitHub
+        已知行为）时自动重试 STALL_RETRIES 次；仍重复返回 None——调用方保留已拉
+        数据、**不推进水位线**（本轮窗口未走完，下次原窗口/游标重试）。"""
+        data = self._graphql_request(query, variables)
+        collection = data["pullRequests" if kind == "prs" else "issues"]
+        pinfo = collection["pageInfo"]
+        if pinfo.get("endCursor") and pinfo["endCursor"] == g.get(f"{kind}_last_cursor"):
+            recovered = False
+            for attempt in range(self.STALL_RETRIES):
+                print(f"[github:{self.id}] {kind} 游标未前进（endCursor 重复），"
+                      f"第 {attempt + 1}/{self.STALL_RETRIES} 次重试同一游标 ...", flush=True)
+                time.sleep(self.STALL_RETRY_SECONDS)
+                data = self._graphql_request(query, variables)
+                collection = data["pullRequests" if kind == "prs" else "issues"]
+                pinfo = collection["pageInfo"]
+                if not pinfo.get("endCursor") or pinfo["endCursor"] != g.get(f"{kind}_last_cursor"):
+                    recovered = True
                     break
-            nodes = collection["nodes"] or []
-            if not nodes:
-                g[f"{kind}_done"] = True
-                break
-            page_new = 0
-            for node in nodes:
-                if self.max_issues and len(cp["issues"]) >= self.max_issues:
-                    break
-                # 增量窗口跟踪：记录本轮看到的 max createdAt（作为下次 since）。
-                # ISO-8601 UTC 等宽（YYYY-MM-DDTHH:MM:SSZ），字典序即时间序，字符串比较安全。
-                created = node.get("createdAt") or ""
-                if created and (max_created is None or created > max_created):
-                    max_created = created
-                number = node["number"]
-                rec = cp["issues"].get(str(number))
-                freshly_pulled = True  # 默认：新编号；重拉分支会置 False
-                if missing:
-                    # 补差：raw 目录或 checkpoint 已有且评论齐 → 跳过（跳过基准以 raw 为准）
-                    comments_done = bool(rec and rec.get("comments")) or (
-                        self.raw_dir / "comments" / f"{number}.json").exists()
-                    if str(number) in known and (not self.fetch_comments or comments_done):
-                        # timeline 事后补采：开关打开且旧数据无 timeline raw → 仅补 timeline
-                        #（canonicalize 侧消费，下次 canonical 再生即得 REFERENCES 边）
-                        if self.fetch_timeline and not (
-                                self.raw_dir / "timeline" / f"{number}.json").exists():
-                            events = self._get_timeline(number)
-                            if events:
-                                self._save_raw("timeline", number, events)
-                        skip_count += 1
-                        continue
-                else:
-                    comments_done = bool(rec and rec.get("comments"))
-                    if rec and (not self.fetch_comments or comments_done):
-                        # 状态/内容同步：远端 updatedAt 比上次拉取新（open→closed / 重新打开 /
-                        # 正文评论变化）→ 重拉覆盖 raw；旧 checkpoint（无 updated_at）在 since
-                        # 有界窗口内重拉一次补记时间戳，无 since 首轮跳过（防升级后整库重扫）。
-                        if not self._needs_refresh(node, rec, since):
-                            skip_count += 1
-                            continue  # 已拉且远端未变化（断点续传/增量均跳过）
-                        refresh_count += 1
-                        comments_done = False  # 重拉：评论一并重取
-                        freshly_pulled = False
-                item = self._item_from_node(node, is_pr)
-                comments = (
-                    self._comments_from_node(node)
-                    if self.fetch_comments and not comments_done
-                    else []
-                )
-                # 评论超过 GraphQL 单次 first:100 上限：REST 兜底补全（极少见的热门帖）
-                if comments and (node.get("comments") or {}).get("pageInfo", {}).get("hasNextPage"):
-                    comments = self._get_comments(number) or comments
-                self._save_raw(kind, number, item)
-                if comments:
-                    self._save_raw("comments", number, comments)
-                # timeline（cross-referenced 事件）：新拉或重拉的编号顺带采集/刷新
-                if self.fetch_timeline and (freshly_pulled or not comments_done):
+            if not recovered:
+                print(f"[github:{self.id}] {kind} 游标持续重复（分页窗口滑动未恢复），"
+                      f"保留已拉数据并保存 checkpoint；**水位线不推进**（本轮窗口未走完，"
+                      f"下次拉取原窗口重试）。若持续卡住，可删除 checkpoint 全量重拉。",
+                      flush=True)
+                return None
+        return collection, pinfo
+
+    def _process_graphql_node(self, cp: dict, kind: str, node: dict,
+                              since: str | None, missing: bool,
+                              known: set[str] | None) -> str:
+        """处理单个 GraphQL 节点：skip/refresh 判定 → 落 raw/评论/timeline → 登记
+        checkpoint。返回 "new" | "refresh" | "skip"。
+
+        missing=True（对账审计）：跳过基准 = known（raw∪checkpoint），旧数据无
+        timeline raw 时仅补采 timeline；否则 = checkpoint 记录 + _needs_refresh
+        （远端 updatedAt 比上次拉取新 → 重拉覆盖）。"""
+        number = node["number"]
+        sn = str(number)
+        rec = cp["issues"].get(sn)
+        comments_done = bool(rec and rec.get("comments"))
+        if missing:
+            if sn in (known or set()) and (not self.fetch_comments or comments_done):
+                # timeline 事后补采：开关打开且旧数据无 timeline raw → 仅补 timeline
+                if self.fetch_timeline and not (
+                        self.raw_dir / "timeline" / f"{number}.json").exists():
                     events = self._get_timeline(number)
                     if events:
                         self._save_raw("timeline", number, events)
-                cp["issues"][str(number)] = {
-                    "fetched_at": _now_iso(),
-                    "comments": comments_done or self.fetch_comments,
-                    "timeline": self.fetch_timeline,
-                    "updated_at": node.get("updatedAt"),
-                }
-                if freshly_pulled:
+                return "skip"
+            freshly_pulled = True
+        else:
+            if rec and (not self.fetch_comments or comments_done):
+                if not self._needs_refresh(node, rec, since):
+                    return "skip"
+                freshly_pulled = False
+                comments_done = False  # 重拉：评论一并重取
+            else:
+                freshly_pulled = True
+        item = self._item_from_node(node, kind == "prs")
+        comments = (
+            self._comments_from_node(node)
+            if self.fetch_comments and not comments_done
+            else []
+        )
+        # 评论超过 GraphQL 单次 first:100 上限：REST 兜底补全（极少见的热门帖）
+        if comments and (node.get("comments") or {}).get("pageInfo", {}).get("hasNextPage"):
+            comments = self._get_comments(number) or comments
+        self._save_raw(kind, number, item)
+        if comments:
+            self._save_raw("comments", number, comments)
+        if self.fetch_timeline and (freshly_pulled or not comments_done):
+            events = self._get_timeline(number)
+            if events:
+                self._save_raw("timeline", number, events)
+        cp["issues"][sn] = {
+            "fetched_at": _now_iso(),
+            "comments": comments_done or self.fetch_comments,
+            "timeline": self.fetch_timeline,
+            "updated_at": node.get("updatedAt"),
+        }
+        return "new" if freshly_pulled else "refresh"
+
+    def _walk_full_graphql(self, cp: dict, g: dict, kind: str,
+                           missing: bool = False) -> tuple[int, int, int]:
+        """全量枚举（CREATED_AT desc，游标断点续传）→ 干净走完建立水位线。
+
+        首建/检查点重建路径：马拉松式长跑，靠每页 checkpoint 续传。missing=True
+        （对账审计）从头枚举不续传，跳过基准 = raw∪checkpoint∪known。"""
+        is_pr = kind == "prs"
+        query = self._PRS_QUERY if is_pr else self._ISSUES_QUERY
+        states = self._graphql_states(self.issue_state, is_pr)
+        owner, repo = self.repo.split("/", 1)
+        cursor = None if missing else g.get(f"{kind}_cursor")
+        g.pop(f"{kind}_last_cursor", None)
+        raw_kind_dir = self.raw_dir / kind
+        collected_kind = len(list(raw_kind_dir.glob("*.json"))) if raw_kind_dir.exists() else 0
+        known: set[str] | None = None
+        if missing:
+            known = {p.stem for p in raw_kind_dir.glob("*.json")} | set(cp["issues"])
+        max_updated: str | None = g.get(f"{kind}_since")
+        new_count = refresh_count = skip_count = 0
+        pages = 0
+        window_done = False
+        while True:
+            if self.max_issues and len(cp["issues"]) >= self.max_issues:
+                break
+            variables = {"owner": owner, "repo": repo, "states": states, "after": cursor,
+                         "withComments": self.fetch_comments,
+                         "first": self.page_size, "commentsFirst": self.comments_page_size,
+                         "order": {"field": "CREATED_AT", "direction": "DESC"}}
+            if not is_pr:
+                variables["filter"] = None  # 全量枚举不带窗口过滤（键保持，查询变量形状不变）
+            page = self._graphql_page(query, variables, g, kind)
+            if page is None:
+                self._save_checkpoint(cp)
+                break
+            collection, pinfo = page
+            total = collection.get("totalCount") or 0
+            nodes = collection["nodes"] or []
+            if not nodes:
+                window_done = True
+                break
+            for node in nodes:
+                if self.max_issues and len(cp["issues"]) >= self.max_issues:
+                    break
+                updated = node.get("updatedAt") or node.get("createdAt") or ""
+                if updated and (max_updated is None or updated > max_updated):
+                    max_updated = updated
+                action = self._process_graphql_node(cp, kind, node, None,
+                                                    missing, known)
+                if action == "new":
                     new_count += 1
-                page_new += 1
-                collected_kind += 1
+                elif action == "refresh":
+                    refresh_count += 1
+                else:
+                    skip_count += 1
+                if action != "skip":
+                    collected_kind += 1
             pages += 1
-            # 游标推进（已确认与上一页不同或首页）
             g[f"{kind}_last_cursor"] = pinfo["endCursor"]
             cursor = pinfo["endCursor"]
             g[f"{kind}_cursor"] = cursor
             if not pinfo.get("hasNextPage"):
-                g[f"{kind}_done"] = True
-            # 每页落 checkpoint：可断点续传
+                window_done = True
             self._save_checkpoint(cp)
-            pct = f"{collected_kind}/{total}" if total else f"{collected_kind}"
-            if incremental:
-                # 增量带 filterBy.since 后 totalCount 是**窗口内**条目数（非全量），
-                # collected_kind 是历史累计——两者不可比，分开显示避免倒挂误导
-                pct = f"累计 {collected_kind} / 窗口 {total}" if total else f"累计 {collected_kind}"
-            print(
-                f"[github:{self.id}] {kind} 第 {pages} 页完成 | "
-                f"本轮 新增 {new_count} / 重拉 {refresh_count} / 跳过 {skip_count} | "
-                f"{kind} 已收 {pct} | 全部已收 {len(cp['issues'])} | 游标 {pinfo['endCursor'][:12]}...",
-                flush=True,
-            )
-            if incremental:
-                # 连续 3 页无新增 → 新数据区已拉完，提前停止（避免每次全扫）
-                if page_new == 0:
-                    stale_pages += 1
-                    if stale_pages >= 3:
-                        if max_created:
-                            g[f"{kind}_since"] = max_created  # 窗口推进（单调不后退）
-                        print(f"[github:{self.id}] {kind} 增量完成"
-                              f"（连续 {stale_pages} 页无新增）", flush=True)
-                        break
-                else:
-                    stale_pages = 0
-            if g.get(f"{kind}_done"):
+            print(f"[github:{self.id}] {kind} 全量枚举第 {pages} 页完成 | "
+                  f"本轮 新增 {new_count} / 重拉 {refresh_count} / 跳过 {skip_count} | "
+                  f"{kind} 已收 {collected_kind}/{total or collected_kind} | "
+                  f"游标 {pinfo['endCursor'][:12]}...", flush=True)
+            if window_done:
                 break
-        if incremental and max_created:
-            g[f"{kind}_since"] = max_created  # 正常翻完（hasNextPage=false）也推进窗口
-        if not g.get(f"{kind}_done"):
-            self._save_checkpoint(cp)
+        if window_done and max_updated:
+            prev = g.get(f"{kind}_since")
+            if not prev or max_updated > prev:
+                g[f"{kind}_since"] = max_updated
+        self._save_checkpoint(cp)
         return new_count, refresh_count, skip_count
 
-    def pull(self, incremental: bool = False, missing: bool = False,
-             numbers: Optional[list[int]] = None,
-             force_numbers: bool = False) -> int:
-        """拉取 GitHub 原始数据（issue + PR + 评论），返回新增条数。
+    def _walk_window_graphql(self, cp: dict, g: dict, kind: str,
+                             since: str) -> tuple[int, int, int]:
+        """时间窗增量（GraphQL，UPDATED_AT DESC）：窗口 = updatedAt ≥ since，越过
+        窗口下界即停；水位线只在干净走完时推进。断点续传：checkpoint 记
+        (窗口起点, 游标)，中断后同窗口从游标续拉——续传期间新插入的顶部条目
+        下一轮窗口自然覆盖（updatedAt ≥ 现在 > 窗口起点，已拉条目幂等跳过）。"""
+        is_pr = kind == "prs"
+        query = self._PRS_QUERY if is_pr else self._ISSUES_QUERY
+        states = self._graphql_states(self.issue_state, is_pr)
+        owner, repo = self.repo.split("/", 1)
+        raw_kind_dir = self.raw_dir / kind
+        collected_kind = len(list(raw_kind_dir.glob("*.json"))) if raw_kind_dir.exists() else 0
+        win = g.get(f"{kind}_window") or {}
+        if win.get("since") == since and win.get("cursor"):
+            cursor = win["cursor"]
+            print(f"[github:{self.id}] {kind} 增量续传（窗口 since={since}，"
+                  f"从上次游标继续）", flush=True)
+        else:
+            cursor = None
+            print(f"[github:{self.id}] {kind} 增量拉取（时间窗口 since={since}，"
+                  f"UPDATED_AT DESC，越过窗口下界即停止）", flush=True)
+        max_updated: str | None = g.get(f"{kind}_since")
+        new_count = refresh_count = skip_count = 0
+        pages = 0
+        window_done = False
+        while True:
+            if self.max_issues and len(cp["issues"]) >= self.max_issues:
+                break
+            variables = {"owner": owner, "repo": repo, "states": states, "after": cursor,
+                         "withComments": self.fetch_comments,
+                         "first": self.page_size, "commentsFirst": self.comments_page_size,
+                         "order": {"field": "UPDATED_AT", "direction": "DESC"}}
+            if not is_pr:
+                variables["filter"] = {"since": since}
+            page = self._graphql_page(query, variables, g, kind)
+            if page is None:
+                self._save_checkpoint(cp)  # 窗口续传态保留（下次同窗口续拉）
+                break
+            collection, pinfo = page
+            total = collection.get("totalCount") or 0
+            nodes = collection["nodes"] or []
+            if not nodes:
+                window_done = True
+                break
+            for node in nodes:
+                if self.max_issues and len(cp["issues"]) >= self.max_issues:
+                    break
+                updated = node.get("updatedAt") or node.get("createdAt") or ""
+                if updated and (max_updated is None or updated > max_updated):
+                    max_updated = updated
+                action = self._process_graphql_node(cp, kind, node, since, False, None)
+                if action == "new":
+                    new_count += 1
+                elif action == "refresh":
+                    refresh_count += 1
+                else:
+                    skip_count += 1
+                if action != "skip":
+                    collected_kind += 1
+            pages += 1
+            g[f"{kind}_last_cursor"] = pinfo["endCursor"]
+            cursor = pinfo["endCursor"]
+            g[f"{kind}_window"] = {"since": since, "cursor": cursor}
+            self._save_checkpoint(cp)
+            # filterBy.since 后 totalCount 是窗口内条目数（非全量历史），分开显示
+            pct = f"累计 {collected_kind} / 窗口 {total}" if total else f"累计 {collected_kind}"
+            print(f"[github:{self.id}] {kind} 增量第 {pages} 页完成 | "
+                  f"本轮 新增 {new_count} / 重拉 {refresh_count} / 跳过 {skip_count} | "
+                  f"{kind} 已收 {pct} | 游标 {pinfo['endCursor'][:12]}...", flush=True)
+            # 终止判定（任一即干净走完）：
+            # - hasNextPage=false：窗口翻完（issues 有服务端过滤时即窗口耗尽）；
+            # - 窗口下界：本页最小 updatedAt < since → 已越过窗口（UPDATED_AT DESC
+            #   排序保证更靠后的条目都在窗外）。PRs 无服务端过滤，走查依赖下界判定。
+            if not pinfo.get("hasNextPage"):
+                window_done = True
+            page_min_updated = min((n.get("updatedAt") or n.get("createdAt") or "")
+                                   for n in nodes)
+            if page_min_updated and page_min_updated < since:
+                window_done = True
+                print(f"[github:{self.id}] {kind} 已越过窗口下界"
+                      f"（本页最小 updatedAt {page_min_updated} < since {since}）——窗口走完",
+                      flush=True)
+            if window_done:
+                break
+        if window_done:
+            g.pop(f"{kind}_window", None)  # 走完清续传态
+            if max_updated:
+                prev = g.get(f"{kind}_since")
+                if not prev or max_updated > prev:
+                    g[f"{kind}_since"] = max_updated
+        self._save_checkpoint(cp)
+        return new_count, refresh_count, skip_count
 
-        - **默认（断点续传）**：从 checkpoint 游标续拉；一次拉完后置 done——
-          之后默认**不再拉取**（日志打印"done 已设置，跳过；如需增量用 --incremental"）；
-          拉取中断后重跑同一命令自动续传；
-        - **incremental=True（--incremental）**：done 后仍增量拉取——时间窗口：
-          从 checkpoint 的 `{kind}_since`（上次增量 max createdAt）起，issues 走
-          filterBy.since 服务端过滤、PR 走 UPDATED_AT DESC 排序，跳过已有编号，
-          连续 3 页无新增停止，把社区新增条目刷入并推进窗口；
-          额外：已拉条目若远端 updatedAt 更新（状态/正文/评论变化，含 open→closed）
-          会重拉覆盖 raw 与评论，状态同步到 canonical/入库；
-        - **missing=True（--pull-missing）**：补差拉取——从头枚举（created desc），
-          跳过 **raw 目录与 checkpoint 中已有的编号**，只拉缺失条目（补历史旧条目），
-          翻到最新后置 done；与时间窗增量互补（增量只覆盖近期，补差不限新旧）；
-        - **numbers=[...]（--numbers）**：REST 单条补拉——对指定编号先试
-          `/pulls/{n}`（404 则 `/issues/{n}`）+ 评论落 raw（隐含 missing 语义，
-          走 REST 不需要 GraphQL token，未认证限流 60 次/小时够单条场景）；
-          默认跳过 raw/checkpoint 已有的编号；**force_numbers=True（--force-numbers）
-          强制重拉覆盖**（raw 与评论已存在也重新拉取，刷新 checkpoint 时间戳）；
-        - **全量重拉**：删除 data/raw/{source_id}/ 与 checkpoint 后重跑（见 USAGE）。
+    def _walk_window_rest(self, cp: dict, g: dict, since: str) -> tuple[int, int, int]:
+        """时间窗增量（REST）：GET /repos/{o}/{r}/issues 一条端点**同时返回
+        issues 与 PRs** 且 since 为服务端过滤——候选枚举只传头信息（轻量），
+        仅新增/重拉条目才逐条完整获取（issue → /issues/{n}，PR → /pulls/{n}，
+        评论/timeline 各一调用）。稳态夜间窗口（大窗口、少量新增）的传输量
+        远小于 GraphQL 内联评论的大页。
+
+        水位线语义：REST 一条走查覆盖两类条目，干净走完时 issues_since/prs_since
+        **同步**推进到本轮 max updatedAt——transport 在 rest/graphql 间切换时
+        窗口仍然正确（graphql 走查只写自己那类的水位线，另一类保持 REST 的较新值；
+        REST 的起点取两者 max，保守覆盖更陈旧的一类）。"""
+        new_count = refresh_count = skip_count = 0
+        pages = 0
+        max_updated: str | None = None
+        window_done = False
+        win = g.get("rest_window") or {}
+        if win.get("since") == since and win.get("page"):
+            page = int(win["page"])
+            print(f"[github:{self.id}] 增量续传（REST，窗口 since={since}，"
+                  f"第 {page} 页起）", flush=True)
+        else:
+            page = 1
+            print(f"[github:{self.id}] 增量拉取（REST：时间窗口 since={since}，"
+                  f"issues+PRs 服务端过滤，越过下界即停）", flush=True)
+        while True:
+            if self.max_issues and len(cp["issues"]) >= self.max_issues:
+                break
+            r = self._get(f"{self.base}/repos/{self.repo}/issues",
+                          {"state": self.issue_state, "sort": "updated",
+                           "direction": "desc", "since": since,
+                           "per_page": min(100, self.page_size), "page": page})
+            items = parse_json(r, f"增量窗口第 {page} 页响应")
+            if not items:
+                window_done = True
+                break
+            boundary = False
+            for item in items:
+                if self.max_issues and len(cp["issues"]) >= self.max_issues:
+                    break
+                updated = item.get("updated_at") or ""
+                if updated and (max_updated is None or updated > max_updated):
+                    max_updated = updated
+                if updated and updated < since:
+                    boundary = True  # 服务端 since 语义为 ≥，理论上不出现；防御性
+                    continue
+                number = int(item["number"])
+                sn = str(number)
+                rec = cp["issues"].get(sn)
+                node = {"updatedAt": updated, "createdAt": item.get("created_at") or ""}
+                if rec and (not self.fetch_comments or rec.get("comments")):
+                    if not self._needs_refresh(node, rec, since):
+                        skip_count += 1
+                        continue
+                action = self._fetch_and_save_item(cp, number)
+                if action == "new":
+                    new_count += 1
+                elif action == "refresh":
+                    refresh_count += 1
+                else:
+                    skip_count += 1
+            pages += 1
+            g["rest_window"] = {"since": since, "page": page + 1}
+            self._save_checkpoint(cp)
+            print(f"[github:{self.id}] 增量(REST) 第 {pages} 页完成 | "
+                  f"本轮 新增 {new_count} / 重拉 {refresh_count} / 跳过 {skip_count}",
+                  flush=True)
+            if boundary or "next" not in r.links:
+                window_done = True
+            if window_done:
+                break
+            page += 1
+        if window_done:
+            g.pop("rest_window", None)  # 走完清续传态
+            if max_updated:
+                # REST 一条走查覆盖两类条目：两类水位线同步推进（单调），
+                # transport 切回 graphql 时窗口仍正确
+                for key in ("issues_since", "prs_since"):
+                    prev = g.get(key)
+                    if not prev or max_updated > prev:
+                        g[key] = max_updated
+        self._save_checkpoint(cp)
+        return new_count, refresh_count, skip_count
+
+    def _fetch_and_save_item(self, cp: dict, number: int) -> str:
+        """单条完整获取并落盘（REST）：issue → /issues/{n}，PR → /pulls/{n}
+        （merged/head 信息只在 pulls 端点）+ 评论 + timeline + checkpoint 登记。
+        返回 "new"（checkpoint 无记录）| "refresh"（有记录，按更新重拉）| "skip"（404）。"""
+        import requests
+
+        sn = str(number)
+        action = "refresh" if sn in cp["issues"] else "new"
+        item: dict = {}
+        kind = ""
+        try:
+            data = parse_json(self._get(f"{self.base}/repos/{self.repo}/pulls/{number}"),
+                              f"#{number} pulls 响应")
+            item = self._item_from_rest(data, is_pr=True)
+            kind = "prs"
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code != 404:
+                raise
+            try:
+                data = parse_json(self._get(f"{self.base}/repos/{self.repo}/issues/{number}"),
+                                  f"#{number} issues 响应")
+            except requests.HTTPError as e2:
+                if e2.response is not None and e2.response.status_code == 404:
+                    print(f"[github:{self.id}] #{number} 不存在（pulls/issues 均 404），跳过")
+                    return "skip"
+                raise
+            # issues 端点对 PR 也会返回（带 pull_request 字段）——补拉 pulls 拿 merged 信息
+            if data.get("pull_request"):
+                try:
+                    data = parse_json(self._get(f"{self.base}/repos/{self.repo}/pulls/{number}"),
+                                      f"#{number} pulls（补拉 merged）响应")
+                except requests.HTTPError:
+                    pass  # merged 信息缺失，降级用 issues 端点数据
+                item = self._item_from_rest(data, is_pr=True)
+                kind = "prs"
+            else:
+                item = self._item_from_rest(data, is_pr=False)
+                kind = "issues"
+        comments = self._get_comments(number) if self.fetch_comments else []
+        self._save_raw(kind, number, item)
+        if comments:
+            self._save_raw("comments", number, comments)
+        if self.fetch_timeline:
+            events = self._get_timeline(number)
+            if events:
+                self._save_raw("timeline", number, events)
+        cp["issues"][sn] = {"fetched_at": _now_iso(), "comments": self.fetch_comments,
+                            "timeline": self.fetch_timeline,
+                            "updated_at": item.get("updated_at")}
+        return action
+
+    def pull(self, limit: Optional[int] = None, since: Optional[str] = None,
+             missing: bool = False, numbers: Optional[list[int]] = None,
+             force_numbers: bool = False, incremental: bool = False) -> int:
+        """唯一拉取口子（2026-12 单入口收敛）：把库追到最新，范围判断内部完成。
+
+        incremental：兼容别名（旧调用方透传），接受但忽略——水位线存在即增量、
+        缺失自动全量初始化，无需显式声明。
+
+        - **常规路径**（不给 numbers/missing）：逐类按水位线分派——
+            水位线（{kind}_since）存在或 since 显式给出 → 时间窗增量
+            （UPDATED_AT DESC，越过窗口下界即停；transport 由来源配置
+            `incremental_transport` 选择：rest 默认 | graphql）；
+            水位线缺失 → 全量枚举建立水位线（CREATED_AT 游标断点续传，首建马拉松）。
+          水位线只在干净走完时推进；中途失败（游标卡死/断网）不推进，下次原窗口
+          重试（增量窗口断点续传：checkpoint 记窗口起点与游标）。
+        - **since**：显式覆盖窗口起点（`--since`，水位线修复/历史补采）——正常拉取
+          不要传，避免重复翻大窗口。
+        - **missing=True（--pull-missing）**：对账审计动词——从头枚举全历史，
+          跳过 raw∪checkpoint 已有编号，只拉缺失（补历史漏采；不走范围判断）。
+        - **numbers（--numbers）**：REST 定向补拉动词（force_numbers 强制重拉）。
+        - **limit**：本次条数上限（窗口走查/全量枚举共用）。
+        - **全量重拉**：删除 data/raw/{source_id}/ 与 checkpoint 后重跑。
         """
         if numbers is not None:
             return self._pull_numbers(list(numbers), force=force_numbers)
         if not self.session.headers.get("Authorization"):
             raise RuntimeError(
-                "拉取（GraphQL）需要 GitHub token：config.github.token 或 GITHUB_TOKEN"
+                "拉取需要 GitHub token：config.github.token 或 GITHUB_TOKEN"
             )
         cp = self._load_checkpoint()
         g = cp.setdefault("graphql", {})
-        # 查询参数变化（closed->all、direction 等）时重置游标（已拉编号保留，不重复）
+        # 查询参数变化（closed->all、direction 等）时重置游标与窗口续传态
+        # （已拉编号保留；水位线与查询参数无关，保留）
         if (
             cp.get("state") != self.issue_state
             or cp.get("sort") != self.sort
             or cp.get("direction") != self.direction
         ):
             print(f"[github:{self.id}] 查询参数变化，重置 GraphQL 游标（已拉编号保留）")
-            # 增量时间窗口与查询参数无关，保留（否则下次增量退化回从头全扫）
-            since_issues, since_prs = g.get("issues_since"), g.get("prs_since")
+            keep = {k: g[k] for k in ("issues_since", "prs_since") if g.get(k)}
             g.clear()
-            g.update(
-                {"issues_cursor": None, "prs_cursor": None,
-                 "issues_done": False, "prs_done": False}
-            )
-            if since_issues:
-                g["issues_since"] = since_issues
-            if since_prs:
-                g["prs_since"] = since_prs
-
+            g.update(keep)
         new_count = 0
         refresh_count = 0
         skip_count = 0
-        # 1) issues（先）
-        if g.get("issues_done") and not incremental and not missing:
-            print(f"[github:{self.id}] issues 已拉取完成（done），默认跳过——"
-                  f"如需拉取社区增量请用 --incremental；补历史缺失用 --pull-missing；"
-                  f"全量重拉请删除 raw 与 checkpoint")
-        else:
-            n, r, s = self._collect_graphql(cp, g, kind="issues", incremental=incremental,
-                                            missing=missing)
+        for kind in (("issues", "prs") if self.include_prs else ("issues",)):
+            n, r, s = self._pull_kind(cp, g, kind, since=since, missing=missing)
             new_count += n
             refresh_count += r
             skip_count += s
-        # 2) PRs（后）
-        if self.include_prs:
-            if g.get("prs_done") and not incremental and not missing:
-                print(f"[github:{self.id}] prs 已拉取完成（done），默认跳过——"
-                      f"如需拉取社区增量请用 --incremental；补历史缺失用 --pull-missing")
-            else:
-                n, r, s = self._collect_graphql(cp, g, kind="prs", incremental=incremental,
-                                                missing=missing)
-                new_count += n
-                refresh_count += r
-                skip_count += s
-
         cp["state"] = self.issue_state
         cp["sort"] = self.sort
         cp["direction"] = self.direction
