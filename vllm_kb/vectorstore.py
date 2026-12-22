@@ -52,6 +52,9 @@ class BaseVectorStore(ABC):
     # lancedb 后端取决于表是否有 lane 结构化列（旧库未回填时为 False，
     # 检索层按 recall_multiplier 扩容召回 + 后过滤补偿）。ReadOnlyVectorStore 转发。
     has_lane_column: bool = True
+    # 是否支持按 repo（多仓检索分面）在召回侧过滤；旧库未回填时为 False，
+    # 检索层扩容召回 + 后过滤补偿（同 lane 的降级策略）。
+    has_repo_column: bool = True
 
     @abstractmethod
     def add_items(self, items: list[VectorItem]) -> None: ...
@@ -69,7 +72,8 @@ class BaseVectorStore(ABC):
         """不重新嵌入，只刷新某文档所有 chunk 的元数据（增量入库的 meta_refresh 用）。"""
 
     @abstractmethod
-    def search(self, vector: list[float], top_k: int = 10, lane: Optional[str] = None) -> list[SearchHit]: ...
+    def search(self, vector: list[float], top_k: int = 10, lane: Optional[str] = None,
+               repos: Optional[list[str]] = None) -> list[SearchHit]: ...
 
     def texts_by_id(self) -> dict[str, str]:
         """全表 id -> text 原文映射（离线回填工具用，不加载向量列）。
@@ -132,12 +136,16 @@ class PythonVectorStore(BaseVectorStore):
         if changed:
             self._save()
 
-    def search(self, vector: list[float], top_k: int = 10, lane: Optional[str] = None) -> list[SearchHit]:
+    def search(self, vector: list[float], top_k: int = 10, lane: Optional[str] = None,
+               repos: Optional[list[str]] = None) -> list[SearchHit]:
         items = self._items.values()
         if lane:
             # lane 过滤：优先 meta.lane，缺省按 source_type 派生（旧数据无 lane 字段）
             items = [it for it in items
                      if (it.meta.get("lane") or lane_for_source_type(it.meta.get("source_type", ""))) == lane]
+        if repos:
+            want = set(repos)
+            items = [it for it in items if str(it.meta.get("repo") or "") in want]
         scored = [(it.id, _cosine(vector, it.vector), it) for it in items]
         scored.sort(key=lambda t: t[1], reverse=True)
         return [
@@ -190,6 +198,7 @@ class LanceDBVectorStore(BaseVectorStore):
             "text": it.text,
             "meta_json": json.dumps(it.meta, ensure_ascii=False),
             "lane": lane,
+            "repo": str(it.meta.get("repo") or ""),
             "vector": it.vector,
         }
 
@@ -237,7 +246,8 @@ class LanceDBVectorStore(BaseVectorStore):
             values={"meta_json": json.dumps(meta, ensure_ascii=False)},
         )
 
-    def search(self, vector: list[float], top_k: int = 10, lane: Optional[str] = None) -> list[SearchHit]:
+    def search(self, vector: list[float], top_k: int = 10, lane: Optional[str] = None,
+               repos: Optional[list[str]] = None) -> list[SearchHit]:
         if self._table is None:
             return []
         q = (
@@ -246,9 +256,16 @@ class LanceDBVectorStore(BaseVectorStore):
             .limit(top_k)
             .select(["id", "doc_id", "text", "meta_json", "_distance"])
         )
+        conds: list[str] = []
         if lane and self.has_lane_column:
             # 召回侧下推过滤（旧库无 lane 列时不过滤，检索层扩容召回 + 后过滤补偿）
-            q = q.where(f"lane = '{lane}'")
+            conds.append(f"lane = '{lane}'")
+        if repos and self.has_repo_column:
+            # 多仓隔离：repo 召回侧下推（旧库无 repo 列时由检索层扩容 + 后过滤补偿）
+            vals = ",".join("'" + str(r).replace("'", "''") + "'" for r in repos)
+            conds.append(f"repo IN ({vals})")
+        if conds:
+            q = q.where(" AND ".join(conds))
         try:
             # 显式声明 _distance 由我们自己选择，避免新版自动附带/未来移除的行为差异
             q = q.disable_scoring_autoprojection()
@@ -273,6 +290,10 @@ class LanceDBVectorStore(BaseVectorStore):
     def has_lane_column(self) -> bool:
         # 空库（表未创建）按 True 处理：新表 _ensure_table 会带 lane 列
         return self._table is None or "lane" in self._table.schema.names
+
+    @property
+    def has_repo_column(self) -> bool:
+        return self._table is None or "repo" in self._table.schema.names
 
     def texts_by_id(self) -> dict[str, str]:
         """全表 id -> text 原文（**不含向量列**，15 万 chunk 内存可控）。
@@ -320,12 +341,17 @@ class ReadOnlyVectorStore(BaseVectorStore):
     def clear(self) -> None:
         raise ReadOnlyError("知识库为只读：禁止清空")
 
-    def search(self, vector: list[float], top_k: int = 10, lane: Optional[str] = None) -> list[SearchHit]:
-        return self._store.search(vector, top_k, lane)
+    def search(self, vector: list[float], top_k: int = 10, lane: Optional[str] = None,
+               repos: Optional[list[str]] = None) -> list[SearchHit]:
+        return self._store.search(vector, top_k, lane, repos=repos)
 
     @property
     def has_lane_column(self) -> bool:
         return getattr(self._store, "has_lane_column", True)
+
+    @property
+    def has_repo_column(self) -> bool:
+        return getattr(self._store, "has_repo_column", True)
 
     def texts_by_id(self) -> dict[str, str]:
         return self._store.texts_by_id()

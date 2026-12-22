@@ -124,14 +124,41 @@ class StorageCfg(BaseModel):
     review_path: str = "data/review.sqlite3"  # Phase 2：审核工作台队列（独立于只读 kb.sqlite3）
 
 
+class CodeRepoCfg(BaseModel):
+    """多仓代码缓存 profile（v4：最早版本 + main 分支 + 日期）。
+
+    - id：检索/API 的 repo 名（vllm-ascend / mooncake / Ascend/pytorch / cann/hccl…）；
+    - host：github | gitcode；repo：owner/name；
+    - min_version：最早版本（含）；空 = 不设下限；include_rc=True 时同 core 的 rc 也纳入；
+    - main_ref：常驻 main 分支（空=自动探测默认分支）；每次更新刷新 HEAD；
+    - index_dirs/exclude_dirs/extensions：索引扫描范围与文件类型（空=代码级默认）。
+    """
+
+    id: str
+    host: str = "github"
+    repo: str = ""
+    component: str = ""
+    min_version: str = ""
+    include_rc: bool = False
+    main_ref: str = ""
+    versions: list[str] = Field(default_factory=list)  # 显式版本清单（覆盖自动选择）
+    index_dirs: list[str] = Field(default_factory=list)
+    exclude_dirs: list[str] = Field(default_factory=list)
+    extensions: list[str] = Field(default_factory=list)
+    max_total_mb: int = 0
+    enabled: bool = True
+
+
 class CodeCfg(BaseModel):
     """版本化代码仓配置（预存主要镜像版本源码快照）。"""
 
-    repo: str = "vllm-project/vllm-ascend"  # 快照来源仓库
-    # 预存版本列表：留空 = 构建脚本默认取全部 tag；填列表则只预存这些
+    repo: str = "vllm-project/vllm-ascend"  # 快照来源仓库（旧单仓字段，兼容）
+    # 预存版本列表：留空 = 构建脚本默认取全部 tag；填列表则只预存这些（旧单仓）
     versions: list[str] = Field(default_factory=list)
     # zip 下载临时目录（构建时用，与存储无关）
     download_workers: int = 2
+    # 多仓 profile（2026-12 多项目扩展）：每仓最早版本 + main 分支 + 日期
+    repos: list[CodeRepoCfg] = Field(default_factory=list)
 
 
 class CodeGraphCfg(BaseModel):
@@ -244,6 +271,9 @@ class RetrievalCfg(BaseModel):
     # case（互串：附 2 条 sim≥0.75 的参考）；reference（互串：附 3 条 sim≥0.55 的
     # 案例、fts_sim_cap 0.75、召回扩容 3 倍）。见 LaneRetrievalCfg 注释。
     lanes: dict[str, LaneRetrievalCfg] = Field(default_factory=dict)
+    # 多仓检索：repo 未指定时的默认仓集合（不默认全量；all 需显式允许）。
+    default_repos: list[str] = Field(default_factory=lambda: ["vllm-ascend"])
+    allow_all_repos: bool = False
 
 
 class ApiCfg(BaseModel):

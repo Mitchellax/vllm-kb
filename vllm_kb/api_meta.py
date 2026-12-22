@@ -69,13 +69,61 @@ def register(app, ctx) -> None:
         finally:
             conn.close()
 
+    @app.get("/repos")
+    def repos():
+        """多仓检索的 repo 分面：配置来源 + 库内文档数 + 默认检索仓。
+
+        repo 与 component 分离：repo 是来源项目/仓库（vllm-ascend/vllm/mooncake/
+        memcache/memfabric/Ascend/pytorch/cann/hccl…），component 是主题/组件。
+        默认检索仓见 retrieval.default_repos（未指定 repo 时生效；all 需显式允许）。
+        """
+        conn = ctx.readonly_sqlite(engine.sqlite_path)
+        try:
+            counts = {r[0]: r[1] for r in conn.execute(
+                "SELECT repo, count(*) FROM docs WHERE repo IS NOT NULL AND repo != '' "
+                "GROUP BY repo").fetchall()}
+        finally:
+            conn.close()
+        configured = []
+        for src in cfg.effective_sources():
+            if src.type in ("github", "gitcode"):
+                configured.append({
+                    "repo": src.id,
+                    "source_repo": str(src.get("repo", "") or ""),
+                    "host": src.type,
+                    "component": str(src.get("component", "") or ""),
+                    "docs": counts.get(src.id, 0),
+                })
+        seen = {r["repo"] for r in configured}
+        for rid, n in sorted(counts.items()):
+            if rid not in seen:
+                configured.append({"repo": rid, "source_repo": "", "host": "",
+                                   "component": "", "docs": n})
+        return {
+            "repos": configured,
+            "default_repos": list(cfg.retrieval.default_repos or []),
+            "allow_all_repos": bool(cfg.retrieval.allow_all_repos),
+            "note": "repo 未指定时按 default_repos 检索；all 需 retrieval.allow_all_repos=true",
+        }
+
     @app.get("/companion")
     def companion(component: str, version: str):
         m = engine.companion
         if m is None:
             return {"component": component, "version": version, "companions": {},
                     "note": "配套矩阵未配置或为空（运行 scripts/build_companion_matrix.py）"}
-        return {"component": component, "version": version, "companions": m.expand(component, version)}
+        # rows = 精确/宽松反查命中的镜像行（含 build-info 通用 components / platforms /
+        # evidence / install_method；用于"哪个 vllm-ascend 镜像含 mooncake 0.3.14.post1"
+        # 这类依赖反查）；companions 保持旧的反向配套展开。
+        rows = m.lookup(component, version)
+        return {
+            "component": component,
+            "version": version,
+            "companions": m.expand(component, version),
+            "rows": [r.model_dump(by_alias=True) for r in rows],
+            "note": ("rows 为含该组件版本的镜像行（build-info 证据优先，缺失诚实）；"
+                     "companions 为反向配套展开；平台差异见 rows[].platforms"),
+        }
 
     @app.get("/matrix")
     def matrix():
@@ -108,11 +156,16 @@ def register(app, ctx) -> None:
         from .confidence import load_release_meta, version_kind
 
         repo = repo or "vllm-project/vllm-ascend"
-        # 简名兼容：vllm-ascend -> vllm-project/vllm-ascend
+        # 简名兼容：vllm-ascend -> vllm-project/vllm-ascend；新增 repo 从 source 配置解析
         if repo in ("vllm-ascend", "ascend"):
             repo = "vllm-project/vllm-ascend"
         elif repo == "vllm":
             repo = "vllm-project/vllm"
+        else:
+            for src in cfg.effective_sources():
+                if src.type in ("github", "gitcode") and src.id == repo:
+                    repo = str(src.get("repo", "") or repo)
+                    break
         repo_slug = repo.replace("/", "-")
         meta = load_release_meta(cfg.resolve(f"data/compatibility/release_calendar.{repo_slug}.json"))
         kind = version_kind(meta, version)

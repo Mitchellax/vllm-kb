@@ -34,6 +34,7 @@ from .config import (
     lane_retrieval_cfg,
 )
 from .embed import EmbeddingClient
+from .repos import repo_id_from_source_id, repo_matches
 from .vectorstore import BaseVectorStore, ReadOnlyVectorStore, build_vector_store
 
 _FTS_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+")
@@ -51,6 +52,7 @@ class SearchResult:
     final: float
     source: str  # vector | fts | both
     component: str = ""
+    repo: str = ""  # 来源项目/仓库（vllm-ascend/vllm/mooncake/…；doc_* 为空）
     resolved: bool = True  # 是否已解决（closed/merged 且有 resolved_at）
     version_ref: str = ""  # 该文档打分时使用的生效版本参考（查询组件版本或配套版本）
     meta: dict[str, Any] = field(default_factory=dict)
@@ -130,6 +132,16 @@ class SearchEngine:
         uri = f"file:{self.sqlite_path.as_posix()}?mode=ro"
         return sqlite3.connect(uri, uri=True)
 
+    def _repo_index_ready(self, conn: sqlite3.Connection) -> bool:
+        """docs.repo 是否已回填（旧库全空 → 召回侧下推会误伤，需退化为扩容+后过滤）。"""
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM docs WHERE repo IS NOT NULL AND repo != '' LIMIT 1"
+            ).fetchone()
+            return row is not None
+        except sqlite3.OperationalError:
+            return False
+
     def close(self) -> None:
         if self._conn is not None:
             self._conn.close()
@@ -147,6 +159,7 @@ class SearchEngine:
         component: Optional[str] = None,
         version: Optional[str] = None,
         lane: Optional[str] = None,
+        repo: Optional[str | list[str]] = None,
     ) -> list[SearchResult]:
         """检索。
 
@@ -162,6 +175,18 @@ class SearchEngine:
         comp = component or parsed_comp
         ver = version or parsed_ver
         semantic = semantic or query
+
+        # repo 分面：逗号字符串/列表；"all" 在引擎层视为不过滤（API 层按配置决定是否允许）。
+        repos: list[str] = []
+        if repo:
+            if isinstance(repo, str):
+                raw = repo.strip()
+                if raw.lower() != "all":
+                    repos = [x.strip() for x in raw.split(",") if x.strip()]
+            else:
+                repos = [str(x).strip() for x in repo if str(x).strip()]
+        # reference lane（手册/文档）不按 repo 过滤：doc_* 没有仓库归属
+        repo_filter = repos if (repos and lane != "reference") else None
 
         # 生效的目标版本：组件查询用组件版本（每个文档按配套关系取自己的参考版本）；
         # 普通查询沿用 target_version 参数或配置默认。
@@ -187,6 +212,7 @@ class SearchEngine:
             "version": ver,
             "semantic_query": semantic,
             "companions": companion_ctx,
+            "repos": repo_filter or [],
         }
 
         # 查询向量：embedding 失败（无 key/网络/服务不可用）时优雅降级为 FTS-only 检索。
@@ -213,26 +239,43 @@ class SearchEngine:
         # 只读模式：本次查询用独立的只读 SQLite 连接（线程安全 + 写必败）
         conn = self._ro_conn() if self.read_only else self.conn
 
+        # 多仓隔离：repo 过滤必须召回侧下推，否则 top-50 被其他仓占满会"误伤为空"。
+        # 旧库尚未回填 repo 列（docs.repo 全空）时退化为扩容召回 + 后过滤。
+        repo_ready = bool(repo_filter) and self._repo_index_ready(conn)
+        push_repos = repo_filter if repo_ready else None
+        if repo_filter and not repo_ready:
+            recall_top_k = max(recall_top_k * 3, recall_top_k)
+
         # 1) 向量召回（embedding 可用时）
         vector_hits = {}
         if embed_ok:
             vector_hits = {
                 h.id: h
-                for h in self.vector_store.search(q_vec, recall_top_k, lane=lane)
+                for h in self.vector_store.search(q_vec, recall_top_k, lane=lane,
+                                                  repos=push_repos)
             }
         # 2) 全文召回（BM25），并与向量结果合并（只读连接仅在 FTS 阶段使用，用后即关）
         try:
             fts_hits = self._fts_search(semantic, self.cfg.retrieval.fts_top_k, conn=conn,
-                                        lane=lane, sim_cap=lcfg.fts_sim_cap if lcfg else 0.5)
+                                        lane=lane, sim_cap=lcfg.fts_sim_cap if lcfg else 0.5,
+                                        repos=push_repos)
             merged: dict[str, dict] = {}
             for hid, hit in vector_hits.items():
                 m = dict(hit.meta or {})
+                # 旧向量 meta 可能无 repo（回填前）：按 doc_id 推导，保证后过滤/返回可用
+                if not m.get("repo"):
+                    m["repo"] = repo_id_from_source_id(
+                        m.get("doc_id") or m.get("source_id") or "", self.cfg)
                 # 向量路径的 chunk meta（入库时嵌入）不含 docs.extra 的验证状态——
                 # 用 SQLite 补全 verification（expert/tested/unverified 参与置信度）
                 try:
                     fm = self._doc_meta_from_fts(hit.text, hid, conn=conn)
-                    if fm and fm.get("verification"):
-                        m["verification"] = fm["verification"]
+                    if fm:
+                        if fm.get("verification"):
+                            m["verification"] = fm["verification"]
+                        for _k in ("created_at", "updated_at", "resolved_at", "repo"):
+                            if not m.get(_k) and fm.get(_k):
+                                m[_k] = fm[_k]
                 except Exception:
                     pass
                 merged[hid] = {"sim": hit.score, "meta": m, "text": hit.text, "src": "vector"}
@@ -252,6 +295,16 @@ class SearchEngine:
             merged = {
                 hid: m for hid, m in merged.items()
                 if lane_for_source_type(m["meta"].get("source_type", "")) == lane
+            }
+        # 3a-2) repo 兜底：旧库未回填 repo 列时召回侧未下推，这里按推导 repo 后过滤；
+        # doc_* 手册没有仓库归属，不参与 repo 隔离。
+        if repo_filter:
+            merged = {
+                hid: m for hid, m in merged.items()
+                if (str(m["meta"].get("source_type", "")).startswith("doc_")
+                    or repo_matches(m["meta"].get("repo", ""),
+                                    m["meta"].get("doc_id", ""),
+                                    repo_filter, self.cfg))
             }
         # 3b) 机型过滤（参考 lane 的结构化检索；经设备词表别名归一）
         if filters and "device" in filters:
@@ -327,6 +380,7 @@ class SearchEngine:
                                             w_hist=conf.w_hist, sigma=conf.sigma), 4),
                     source=m["src"],
                     component=doc_comp,
+                    repo=str(meta.get("repo") or ""),
                     resolved=resolved,
                     version_ref=version_ref or "",
                     meta=meta,
@@ -434,7 +488,8 @@ class SearchEngine:
     # ---------------- FTS ----------------
 
     def _fts_search(self, query: str, limit: int, conn: Optional[sqlite3.Connection] = None,
-                    lane: Optional[str] = None, sim_cap: float = 0.5) -> dict[str, tuple[float, str]]:
+                    lane: Optional[str] = None, sim_cap: float = 0.5,
+                    repos: Optional[list[str]] = None) -> dict[str, tuple[float, str]]:
         """FTS5 短语匹配（查询侧 jieba 分词）；失败则退化为单 token 前缀。
 
         分词只作用于查询串与索引列（indexed_text），返回文本为原文（snippet 展示）。
@@ -449,15 +504,18 @@ class SearchEngine:
         if not toks:
             return {}
         phrase = '"' + " ".join(toks) + '"'
-        rows = self._fts_query(phrase, limit, conn=conn, lane=lane, sim_cap=sim_cap)
+        rows = self._fts_query(phrase, limit, conn=conn, lane=lane, sim_cap=sim_cap,
+                               repos=repos)
         if not rows:
             # 退化为 token 前缀 OR 匹配
             fallback = " OR ".join(f'"{t}"*' for t in toks[:8])
-            rows = self._fts_query(fallback, limit, conn=conn, lane=lane, sim_cap=sim_cap)
+            rows = self._fts_query(fallback, limit, conn=conn, lane=lane, sim_cap=sim_cap,
+                                   repos=repos)
         return {r[0]: (r[1], r[2]) for r in rows}
 
     def _fts_query(self, match_expr: str, limit: int, conn: Optional[sqlite3.Connection] = None,
-                   lane: Optional[str] = None, sim_cap: float = 0.5) -> list[tuple[str, float, str]]:
+                   lane: Optional[str] = None, sim_cap: float = 0.5,
+                   repos: Optional[list[str]] = None) -> list[tuple[str, float, str]]:
         conn = conn or self.conn
         # 分道下推：JOIN docs 按 source_type 过滤，且在 LIMIT 之前。
         # INNER JOIN 要求 docs 行存在——真实数据恒有（chunks 由文档派生）。
@@ -466,12 +524,19 @@ class SearchEngine:
             lane_cond = " AND docs.source_type LIKE 'doc_%'"
         elif lane == "case":
             lane_cond = " AND docs.source_type NOT LIKE 'doc_%'"
+        repo_cond = ""
+        repo_params: list[str] = []
+        if repos:
+            # repo 召回侧下推（docs.repo 已回填时生效）；doc_* 手册无仓库归属，保持可见
+            marks = ",".join("?" for _ in repos)
+            repo_cond = f" AND (docs.repo IN ({marks}) OR docs.source_type LIKE 'doc_%')"
+            repo_params = list(repos)
         try:
             cur = conn.execute(
                 f"""SELECT chunks_fts.chunk_id, bm25(chunks_fts) AS s, chunks_fts.text
                     FROM chunks_fts JOIN docs ON docs.source_id = chunks_fts.doc_id
-                    WHERE chunks_fts MATCH ?{lane_cond} ORDER BY s LIMIT ?""",
-                (match_expr, limit),
+                    WHERE chunks_fts MATCH ?{lane_cond}{repo_cond} ORDER BY s LIMIT ?""",
+                (match_expr, *repo_params, limit),
             )
             out = []
             for chunk_id, s, text in cur.fetchall():
@@ -492,35 +557,49 @@ class SearchEngine:
         ).fetchone()
         if not doc_id:
             return {}
+        # 兼容精简测试库/旧库：按 docs 实际列选择（缺 updated_at/repo 等新列时不报错）
+        try:
+            doc_cols = {r[1] for r in conn.execute("PRAGMA table_info(docs)").fetchall()}
+        except sqlite3.OperationalError:
+            doc_cols = set()
+        cols = ["source_type", "url", "title", "created_at"]
+        if "updated_at" in doc_cols:
+            cols.append("updated_at")
+        cols += ["resolved_at", "status", "labels", "version_span_min",
+                 "reliability", "component", "extra", "tags"]
+        if "repo" in doc_cols:
+            cols.append("repo")
         row = conn.execute(
-            """SELECT source_type, url, title, created_at, resolved_at, status,
-                      labels, version_span_min, reliability, component, extra, tags
-               FROM docs WHERE source_id = ?""",
+            f"SELECT {', '.join(cols)} FROM docs WHERE source_id = ?",
             (doc_id[0],),
         ).fetchone()
         if not row:
             return {}
         import json as _json
 
-        extra = _json.loads(row[10] or "{}")
+        r = dict(zip(cols, row))
+        extra = _json.loads(r.get("extra") or "{}")
         meta = {
             "doc_id": doc_id[0],
-            "source_type": row[0],
+            "source_type": r.get("source_type", ""),
             # lane 派生（分道兜底过滤用）：FTS-only 命中的 meta 没有向量库的 lane 列
-            "lane": lane_for_source_type(row[0]),
-            "url": row[1],
-            "title": row[2],
-            "created_at": row[3],
-            "resolved_at": row[4],
-            "status": row[5],
-            "labels": _json.loads(row[6] or "[]"),
+            "lane": lane_for_source_type(r.get("source_type", "")),
+            "url": r.get("url"),
+            "title": r.get("title"),
+            "created_at": r.get("created_at"),
+            "updated_at": r.get("updated_at", ""),
+            "resolved_at": r.get("resolved_at"),
+            "status": r.get("status"),
+            "labels": _json.loads(r.get("labels") or "[]"),
             # version_span_max 不读库（历史列含旧版日历推导的跨仓库错配值，见 _derive_span_max）
-            "version_span_min": row[7],
-            "reliability": row[8],
-            "component": row[9] or "",
+            "version_span_min": r.get("version_span_min"),
+            "reliability": r.get("reliability"),
+            "component": r.get("component") or "",
+            # repo 分面：优先 docs.repo；旧数据为空时从 source_id 推导
+            "repo": (r.get("repo") or repo_id_from_source_id(doc_id[0], self.cfg)),
             "kind": extra.get("kind", ""),
             "verification": extra.get("verification", ""),  # unverified | tested | expert（质量分级维度 B）
-            "tags": _json.loads(row[11]) if row[11] else [],  # 文档最终标签（两级分类）
+            "tags": _json.loads(r.get("tags") or "[]"),  # 文档最终标签（两级分类）
         }
         # FTS 路径补 section（chunks_meta.section，PDF 手册章节标题）
         sec = conn.execute(
@@ -540,6 +619,14 @@ class SearchEngine:
             return False
         if "component" in filters and meta.get("component") != filters["component"]:
             return False
+        # repo 过滤（filters.repo / filters.repos）：doc_* 手册无仓库归属，不参与
+        if not str(meta.get("source_type", "")).startswith("doc_"):
+            if "repo" in filters and filters["repo"]:
+                if meta.get("repo") != filters["repo"]:
+                    return False
+            if "repos" in filters and filters["repos"]:
+                if meta.get("repo") not in set(filters["repos"]):
+                    return False
         if "min_created" in filters:
             mc = filters["min_created"]
             c = meta.get("created_at") or ""
@@ -587,6 +674,7 @@ class SearchEngine:
         component: Optional[str] = None,
         version: Optional[str] = None,
         lane: str = "case",
+        repo: Optional[str | list[str]] = None,
     ) -> tuple[list[SearchResult], list[SearchResult], str]:
         """分道检索 + 有界互串（crossover）。
 
@@ -596,7 +684,8 @@ class SearchEngine:
         """
         lane = lane if lane in ("case", "reference") else "case"
         main = self.search(query, target_version=target_version, now=now, top_k=top_k,
-                           filters=filters, component=component, version=version, lane=lane)
+                           filters=filters, component=component, version=version, lane=lane,
+                           repo=repo)
         lcfg = lane_retrieval_cfg(self.cfg.retrieval, lane)
         related: list[SearchResult] = []
         if lcfg.crossover_enabled and main:
@@ -604,7 +693,8 @@ class SearchEngine:
             other = "reference" if lane == "case" else "case"
             rel = self.search(query, target_version=target_version, now=now,
                               top_k=lcfg.crossover_recall, filters=filters,
-                              component=component, version=version, lane=other)
+                              component=component, version=version, lane=other,
+                              repo=repo)
             main_doc_ids = {r.doc_id for r in main}
             related = [r for r in rel
                        if r.similarity >= lcfg.crossover_threshold
@@ -623,6 +713,7 @@ class TitleHit:
     component: str
     resolved: bool
     resolved_at: Optional[str] = None
+    repo: str = ""
 
 
 def title_search(
@@ -631,6 +722,7 @@ def title_search(
     component: Optional[str] = None,
     limit: int = 20,
     match: str = "contains",
+    repos: Optional[list[str]] = None,
 ) -> list[TitleHit]:
     """标题/文档名子串精确检索（SQL LIKE，title 或 source_id 匹配）。
 
@@ -662,15 +754,33 @@ def title_search(
         # title 按 match 语义；source_id（文件名）始终子串匹配
         title_pat = f"%{variant}%" if match == "contains" else f"{variant}%"
         sid_pat = f"%{variant}%"
-        sql = "SELECT source_id, title, url, component, resolved_at FROM docs " \
+        sql = "SELECT source_id, title, url, component, resolved_at, repo FROM docs " \
               "WHERE (title LIKE ? OR source_id LIKE ?)"
         params: list = [title_pat, sid_pat]
         if component:
             sql += " AND component = ?"
             params.append(component)
+        if repos:
+            marks = ",".join("?" for _ in repos)
+            sql += f" AND (repo IN ({marks}) OR source_type LIKE 'doc_%')"
+            params.extend(repos)
         sql += " ORDER BY length(title) LIMIT ?"
         params.append(limit)
-        for sid, title, url, comp, resolved_at in conn.execute(sql, params).fetchall():
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            # 精简测试库/旧库无 repo/source_type 列：按旧列查（repo 过滤不生效）
+            old_sql = "SELECT source_id, title, url, component, resolved_at FROM docs " \
+                      "WHERE (title LIKE ? OR source_id LIKE ?)"
+            old_params: list = [title_pat, sid_pat]
+            if component:
+                old_sql += " AND component = ?"
+                old_params.append(component)
+            old_sql += " ORDER BY length(title) LIMIT ?"
+            old_params.append(limit)
+            rows = [(r[0], r[1], r[2], r[3], r[4], "") for r in
+                    conn.execute(old_sql, old_params).fetchall()]
+        for sid, title, url, comp, resolved_at, repo in rows:
             if sid in seen:
                 continue
             seen.add(sid)
@@ -680,6 +790,7 @@ def title_search(
                     title=title or "",
                     url=url or "",
                     component=comp or "",
+                    repo=repo or "",
                     resolved=bool(resolved_at),
                     resolved_at=resolved_at,
                 )

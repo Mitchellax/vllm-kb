@@ -229,6 +229,7 @@ def signature_search(
     top_k: int = 15,
     per_sig_limit: int = 30,
     component: Optional[str] = None,
+    repos: Optional[list[str]] = None,
 ) -> list[SignatureHit]:
     """用签名做精确检索：FTS 短语命中，按命中签名加权聚合。
 
@@ -263,16 +264,29 @@ def signature_search(
         for doc_id, sc in sig_doc_score.items():
             agg[doc_id]["score"] += sc
 
-    # 查元数据（title/url/component）
+    # 查元数据（title/url/component/repo）
     hits: list[SignatureHit] = []
+    want_repos = set(repos or [])
     for doc_id, info in agg.items():
-        row = conn.execute(
-            "SELECT title, url, component FROM docs WHERE source_id = ?", (doc_id,)
-        ).fetchone()
+        try:
+            row = conn.execute(
+                "SELECT title, url, component, repo, source_type FROM docs WHERE source_id = ?",
+                (doc_id,),
+            ).fetchone()
+        except Exception:
+            # 旧库/精简测试库无 repo/source_type 列：按旧列查，repo 过滤视为不命中
+            old = conn.execute(
+                "SELECT title, url, component FROM docs WHERE source_id = ?", (doc_id,)
+            ).fetchone()
+            row = (old[0], old[1], old[2], "", "") if old else None
         if not row:
             continue
         if component and row[2] != component:
             continue
+        # 多仓隔离：doc_* 手册无仓库归属，不参与 repo 过滤
+        if want_repos and not str(row[4] or "").startswith("doc_"):
+            if (row[3] or "") not in want_repos:
+                continue
         hits.append(
             SignatureHit(
                 doc_id=doc_id,

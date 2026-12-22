@@ -1058,6 +1058,7 @@ class GithubPuller:
                 "comment_count": len(comments),
                 "github_number": number,
                 "repo": self.repo,
+                "repo_id": self.id,
                 "kind": kind,
                 "merged": merged,
                 "merged_at": pr_info.get("merged_at"),
@@ -1079,6 +1080,7 @@ class GithubPuller:
                 "comment_count": len(comments),
                 "github_number": number,
                 "repo": self.repo,
+                "repo_id": self.id,
                 "kind": kind,
             }
             # 正文/环境段提取所有组件版本：主组件进 version_span，其余进 component_versions

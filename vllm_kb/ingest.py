@@ -25,6 +25,7 @@ from .config import AppConfig, lane_for_source_type
 from .embed import EmbeddingClient
 from .fts_tokenizer import register_words, tokenize_text
 from .models import KbDocument
+from .repos import repo_id_for_doc
 from .tagging import DeviceGlossary, TagRegistry, merge_final
 from .vectorstore import BaseVectorStore, VectorItem
 
@@ -35,6 +36,7 @@ CREATE TABLE IF NOT EXISTS docs (
   url TEXT,
   title TEXT,
   created_at TEXT,
+  updated_at TEXT,
   resolved_at TEXT,
   status TEXT,
   labels TEXT,
@@ -42,6 +44,7 @@ CREATE TABLE IF NOT EXISTS docs (
   version_span_max TEXT,
   reliability REAL,
   component TEXT,
+  repo TEXT,
   content_hash TEXT,
   embed_hash TEXT,
   extra TEXT,
@@ -98,6 +101,8 @@ def _connect(sqlite_path: Path) -> sqlite3.Connection:
         ("content_hash", "ALTER TABLE docs ADD COLUMN content_hash TEXT"),
         ("embed_hash", "ALTER TABLE docs ADD COLUMN embed_hash TEXT"),
         ("component", "ALTER TABLE docs ADD COLUMN component TEXT"),
+        ("repo", "ALTER TABLE docs ADD COLUMN repo TEXT"),
+        ("updated_at", "ALTER TABLE docs ADD COLUMN updated_at TEXT"),
         ("tags", "ALTER TABLE docs ADD COLUMN tags TEXT"),
     ):
         if col not in cols:
@@ -197,7 +202,7 @@ def _window_rate(
 
 
 def chunk_meta(doc: KbDocument, reliability: float, tags: Optional[list[str]] = None,
-               devices: Optional[list[str]] = None) -> dict[str, Any]:
+               devices: Optional[list[str]] = None, repo: str = "") -> dict[str, Any]:
     return {
         "doc_id": doc.source_id,
         "source_type": doc.source_type,
@@ -209,6 +214,7 @@ def chunk_meta(doc: KbDocument, reliability: float, tags: Optional[list[str]] = 
         "url": doc.url,
         "title": doc.title,
         "created_at": doc.created_at,
+        "updated_at": doc.updated_at,
         "resolved_at": doc.resolved_at,
         "status": doc.status,
         "labels": doc.labels,
@@ -217,6 +223,8 @@ def chunk_meta(doc: KbDocument, reliability: float, tags: Optional[list[str]] = 
         # 一律查询期按仓库日历现算，不落库、不随 meta/API 返回）
         "version_span_min": doc.version_span.min,
         "component": doc.component,
+        # repo：多仓检索分面（vllm-ascend/vllm/mooncake/…；doc_* 为空）
+        "repo": repo or str(doc.extra.get("repo_id") or ""),
         "kind": doc.extra.get("kind", ""),
         "reliability": reliability,
     }
@@ -233,19 +241,20 @@ def doc_devices(doc: KbDocument, glossary: DeviceGlossary) -> list[str]:
 
 def _upsert_docs_row(conn: sqlite3.Connection, doc: KbDocument, rel: float,
                      embed_hash: str, meta_hash: str,
-                     tags: Optional[list[str]] = None) -> None:
+                     tags: Optional[list[str]] = None, repo: str = "") -> None:
     conn.execute(
         """INSERT OR REPLACE INTO docs
-           (source_id, source_type, url, title, created_at, resolved_at, status,
-            labels, version_span_min, version_span_max, reliability, component,
+           (source_id, source_type, url, title, created_at, updated_at, resolved_at, status,
+            labels, version_span_min, version_span_max, reliability, component, repo,
             content_hash, embed_hash, extra, tags)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             doc.source_id,
             doc.source_type,
             doc.url,
             doc.title,
             doc.created_at,
+            doc.updated_at,
             doc.resolved_at,
             doc.status,
             json.dumps(doc.labels, ensure_ascii=False),
@@ -253,6 +262,7 @@ def _upsert_docs_row(conn: sqlite3.Connection, doc: KbDocument, rel: float,
             doc.version_span.max,
             rel,
             doc.component,
+            repo,
             meta_hash,
             embed_hash,
             json.dumps(doc.extra, ensure_ascii=False),
@@ -367,12 +377,14 @@ def ingest_docs(
             # 最终标签 = (自动 − 排除) ∪ 人工（覆盖层见 doc_tags 表）
             ov = overlay.get(doc.source_id, {})
             final_tags = merge_final(doc.tags or [], ov.get("excluded", []), ov.get("manual", []))
+            repo = repo_id_for_doc(doc.source_id, doc.extra, cfg)
             # 幂等：先删旧（攒批，flush 时先删后加）
             pending_deletes.append(doc.source_id)
             conn.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc.source_id,))
             conn.execute("DELETE FROM chunks_meta WHERE doc_id = ?", (doc.source_id,))
             # 写向量（攒批）：chunk meta 带 section（所属章节标题）+ tags（最终标签）+ lane/devices
-            base_meta = chunk_meta(doc, rel, tags=final_tags, devices=doc_devices(doc, glossary))
+            base_meta = chunk_meta(doc, rel, tags=final_tags,
+                                   devices=doc_devices(doc, glossary), repo=repo)
             items = []
             for c, v in zip(chunks, doc_vecs):
                 m = dict(base_meta)
@@ -381,7 +393,7 @@ def ingest_docs(
                 items.append(VectorItem(id=c.chunk_id, vector=v, meta=m, text=c.text))
             pending_adds.extend(items)
             # 写 SQLite
-            _upsert_docs_row(conn, doc, rel, eh, mh, tags=final_tags)
+            _upsert_docs_row(conn, doc, rel, eh, mh, tags=final_tags, repo=repo)
             upsert_auto_snapshot_conn(conn, doc.source_id, doc.tags or [])
             for c in chunks:
                 # FTS 索引列存 jieba 分词文本（中文词可独立命中）；text 列存原文（snippet 展示）
@@ -450,10 +462,12 @@ def ingest_docs(
                     ov = overlay.get(doc.source_id, {})
                     final_tags = merge_final(doc.tags or [], ov.get("excluded", []),
                                              ov.get("manual", []))
-                    _upsert_docs_row(conn, doc, rel, eh, mh, tags=final_tags)
+                    repo = repo_id_for_doc(doc.source_id, doc.extra, cfg)
+                    _upsert_docs_row(conn, doc, rel, eh, mh, tags=final_tags, repo=repo)
                     vector_store.update_doc_meta(
                         doc.source_id,
-                        chunk_meta(doc, rel, tags=final_tags, devices=doc_devices(doc, glossary)))
+                        chunk_meta(doc, rel, tags=final_tags,
+                                   devices=doc_devices(doc, glossary), repo=repo))
                     upsert_auto_snapshot_conn(conn, doc.source_id, doc.tags or [])
                     stats["meta_refresh"] += 1
                     continue
@@ -472,7 +486,8 @@ def ingest_docs(
                 ov = overlay.get(doc.source_id, {})
                 final_tags = merge_final(doc.tags or [], ov.get("excluded", []),
                                          ov.get("manual", []))
-                _upsert_docs_row(conn, doc, rel, eh, mh, tags=final_tags)
+                repo = repo_id_for_doc(doc.source_id, doc.extra, cfg)
+                _upsert_docs_row(conn, doc, rel, eh, mh, tags=final_tags, repo=repo)
                 upsert_auto_snapshot_conn(conn, doc.source_id, doc.tags or [])
                 stats["skipped_empty"] += 1
                 continue

@@ -25,6 +25,9 @@ class SearchRequest(BaseModel):
     version: Optional[str] = None
     top_k: Optional[int] = None
     filters: dict[str, Any] = Field(default_factory=dict)
+    # 多仓隔离：逗号分隔 repo id（vllm-ascend,vllm,mooncake,cann/hccl…）；
+    # 省略 = retrieval.default_repos（默认 vllm-ascend）；all 需显式配置允许。
+    repo: Optional[str] = None
     # 检索分道：case（默认，故障案例）/ reference（内网手册等参考文档）。
     # 空串 = case。另一道的少量高相似命中以 related_* 独立分组返回（互串不占席位）。
     lane: str = ""
@@ -51,6 +54,7 @@ class SignatureRequest(BaseModel):
     text: str  # 原始报错/描述，现场提取签名
     component: Optional[str] = None
     top_k: Optional[int] = 15
+    repo: Optional[str] = None
 
 
 class TagMatchRequest(BaseModel):
@@ -71,6 +75,10 @@ def register(app, ctx) -> None:
             "title": _out(r.title),
             "url": r.url,
             "component": r.component,
+            "repo": r.repo,
+            "created_at": r.meta.get("created_at", ""),
+            "updated_at": r.meta.get("updated_at", ""),
+            "resolved_at": r.meta.get("resolved_at", ""),
             "resolved": r.resolved,
             "section": r.meta.get("section", ""),  # PDF 手册等：所属章节标题
             "kind": r.meta.get("kind", ""),
@@ -102,6 +110,12 @@ def register(app, ctx) -> None:
     @app.post("/search")
     def search(req: SearchRequest):
         filters = dict(req.filters or {})
+        from .repos import normalize_repos
+
+        try:
+            repos = normalize_repos(req.repo, cfg, component=req.component)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         # component 参数同时作为结果过滤（组件查询的 companion 展开 + 过滤）
         if req.component and "component" not in filters:
             filters["component"] = req.component
@@ -114,10 +128,12 @@ def register(app, ctx) -> None:
             top_k=req.top_k,
             filters=filters or None,
             lane=lane,
+            repo=repos,
         )
         # 互串分组：case 附"相关参考"，reference 附"相关案例"——独立字段不占 results 席位
         return {
             "lane": lane_used,
+            "scope": {"repos": repos, "default": req.repo is None},
             "context": engine.last_context,
             "results": [_result_json(r) for r in main],
             "related_references": ([_result_json(r) for r in related]
@@ -201,6 +217,12 @@ def register(app, ctx) -> None:
         返回聚合视图：提取签名 + 命中的社区高频信号词 + 精确命中 + 标题精确命中。
         """
         from .signature import extract_signatures, format_signatures, signature_search
+        from .repos import normalize_repos
+
+        try:
+            repos = normalize_repos(req.repo, cfg, component=req.component)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
         # 加载源码符号表（三层提取的优先层）；失败则退回基础正则
         try:
@@ -222,23 +244,26 @@ def register(app, ctx) -> None:
         conn = ctx.readonly_sqlite(engine.sqlite_path)
         try:
             hits = signature_search(
-                conn, sigs, top_k=req.top_k or 15, component=req.component,
+                conn, sigs, top_k=req.top_k or 15, component=req.component, repos=repos,
             )
             # 标题精确命中（信号词/签名在标题里出现的最直接线索）
             from .search import title_search
 
             title_hits: list[dict] = []
             for sw in signal_hits[:5]:
-                for th in title_search(conn, sw["word"], component=req.component, limit=5):
+                for th in title_search(conn, sw["word"], component=req.component, limit=5,
+                                       repos=repos):
                     if not any(t["doc_id"] == th.doc_id for t in title_hits):
                         title_hits.append({
                             "doc_id": th.doc_id, "title": th.title, "url": th.url,
-                            "component": th.component, "resolved": th.resolved,
+                            "component": th.component, "repo": th.repo,
+                            "resolved": th.resolved,
                             "signal": sw["word"],
                         })
         finally:
             conn.close()
         return {
+            "scope": {"repos": repos, "default": req.repo is None},
             "signatures": [
                 {"text": s.text, "kind": s.kind, "weight": s.weight, "origin": s.origin}
                 for s in sigs
@@ -266,24 +291,34 @@ def register(app, ctx) -> None:
         }
 
     @app.get("/title")
-    def title(keyword: str, component: Optional[str] = None, limit: int = 20, match: str = "contains"):
+    def title(keyword: str, component: Optional[str] = None, limit: int = 20,
+              match: str = "contains", repo: Optional[str] = None):
         """标题子串精确检索（SQL LIKE）：已知现象找 issue 的最快路径。"""
         from .search import title_search
+        from .repos import normalize_repos
+
+        try:
+            repos = normalize_repos(repo, cfg, component=component)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
         conn = ctx.readonly_sqlite(engine.sqlite_path)
         try:
-            hits = title_search(conn, keyword, component=component, limit=limit, match=match)
+            hits = title_search(conn, keyword, component=component, limit=limit, match=match,
+                                repos=repos)
         finally:
             conn.close()
         return {
             "keyword": keyword,
             "component": component,
+            "scope": {"repos": repos, "default": repo is None},
             "results": [
                 {
                     "doc_id": h.doc_id,
                     "title": _out(h.title),
                     "url": h.url,
                     "component": h.component,
+                    "repo": h.repo,
                     "resolved": h.resolved,
                     "resolved_at": h.resolved_at,
                 }
