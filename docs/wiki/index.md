@@ -33,5 +33,6 @@ wiki 按主题拆分，每页只讲清一件事。页与页之间不重复：同
 - [../analysis/](../analysis/) — 社区故障分析案例、数据模型设计记录，以及设计/实施记录：
   [检索分层与接口重设计](../analysis/design-retrieval-layering.md)、
   [审核工作台 v2](../analysis/design-review-console-v2.md)、
-  [adapter 层重构](../analysis/design-adapter-layer.md)。
+  [adapter 层重构](../analysis/design-adapter-layer.md)、
+  [多项目扩展评估](../analysis/design-multi-project.md)。
 - [../archive/](../archive/README.md) — 已完成使命的设计文档与验收记录（不再维护）。
