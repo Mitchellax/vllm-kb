@@ -1,347 +1,248 @@
-# 设计评估：多项目扩展（Mooncake / memcache / CANN）——v2
+# 设计评估：多项目扩展（Mooncake / memcache / CANN）——v3
 
-状态：**评估提案，待确认仓库范围与决策点**（2026-12-22 修订）。v1 的结论有三处被
-新事实推翻：memcache 与 CANN 在 **GitCode/AtomGit**（不是 GitHub）；代码缓存改为
-**各仓偏全量**、版本矩阵只做**依赖查询**；检索接口增加**目标仓库显式隔离**。
-另补充镜像 `build-info.json` 的直接证据调研。
+状态：**方案修订（2026-12-22 晚）**。按用户确认的口径更新：CANN 固定仓缓存、
+GitCode 采集、只拉 release（vllm-ascend 看护 rc）、每仓 `main` 分支与日期返回、
+镜像 build-info 作为矩阵主证据、缺失诚实、检索显式 repo 隔离（默认仓可配置、逗号多仓、
+暂不做 all/related）。
 
 ## 0. 结论摘要
 
-- **平台**：Mooncake 在 GitHub（`kvcache-ai/Mooncake`）；memcache 原仓在 GitCode
-  （`Ascend/memcache`，GitHub `HMS-lab/memcache` 只是滞后镜像）；CANN 是 GitCode 的
-  **`cann` 组织**（101 个仓、77k issues/170k PRs），**不存在单个 "CANN" 仓**，必须定范围。
-- **GitCode 采集可行**：`api.gitcode.com/api/v5`（AtomGit 同源）有 issues/PR/评论/关联
-  PR/tags/search 接口，支持 `since` + 分页，结构与 GitHub 大体同构；**没有 timeline/
-  cross-referenced 事件**，用 issue↔PR 关联接口替代；匿名可读但共享限流（实测 429），
-  必须带 PAT（默认 400/分、4000/时）。代码用 `git clone/ls-remote`（公开仓可匿名）。
-- **代码缓存**：改为 repo profile + **偏全量缓存**（版本策略：全部 tag/全部 release/
-  最近 N/精选），不再由版本矩阵决定下载哪些版本；GitHub 走 zip、GitCode 走 git 浅克隆。
-- **版本矩阵**：定位改为**依赖查询表**，不再驱动下载。镜像里已有官方采集产物
-  **`/usr/share/vllm-ascend/build-info.json`**（schema v2），直接给出 cann/vllm/
-  vllm_ascend/torch/torch-npu/mooncake/memfabric/memcache/flash-*/deep-* 的版本与
-  commit；另有 layer 内 `*.dist-info` 与 pip 命令可作旁证。矩阵据此重写证据链，并
-  泛化为通用 `components` map（保留旧列兼容、支持反查）。
-- **检索隔离**：**建议做**。`/search` 增加 `repo`（默认 `all`；指定则严格隔离并召回
-  下推）；`all` 或省略才全仓。跨仓根因用显式 `related`（独立分组）或多仓列表，不
-  默认混入。`component` 保持主题/版本上下文语义不变。
-- **检索层级**：lane（case/reference）不动；repo/project 做**分面**；隔离要生效必须先
-  做召回侧下推（否则 top-50 被 vllm 占满，过滤后误伤为空）；版本按项目隔离。
+- **平台**：Mooncake 在 GitHub；memcache 原仓在 GitCode `Ascend/memcache`；CANN 是 GitCode
+  `cann` 组织（101 仓）。采集需新增 `GitcodePuller`（REST + git），CANN 固定仓列表。
+- **CANN 固定仓建议**（旧包映射见 §1.3）：第一批 `hccl`、`hixl`、`runtime`、`ge`、
+  `ops-transformer`、`ops-nn`、`opbase`、`asc-devkit`；诊断加 `asc-tools`、`oam-tools`；
+  第二批 `hcomm`、`shmem`、`metadef`、`ops-math`、`Ascend/pytorch`（跨 org，可选）。
+- **版本矩阵**：镜像内 `build-info.json` 为主证据（实测覆盖 mooncake/memfabric/memcache 等）；
+  **build-info 有就以其为准，层里没写/not found 就缺失，不跨平台、不跨证据回填**；
+  旧镜像（无 build-info）才走 history/env/requirements 回退并标注证据。矩阵只做依赖查询，
+  不再驱动代码下载。多平台 tag 已实证分开（CI matrix + build-info 差异），按镜像/tag 存行。
+- **代码缓存**：各仓偏全量 + `main` 分支常驻。vllm-ascend 含 rc；vllm / Mooncake /
+  memcache / CANN 固定仓只拉 release（`.post` 算 release）；每仓 `main` 快照每次更新；
+  检索结果返回版本/分支对应的日期（tag 发布日或 commit 日期）。
+- **memfabric**：`memfabric-hybrid`（`Ascend/memfabric_hybrid`）是 MemCache 的底座；
+  Mooncake 的 MemFabric Transport 是**另一层**（TENT transport，dlopen `libmf_smem.so`，
+  要求兼容的 MemFabric revision；A3 旧镜像实际走 Ascend Direct/HIXL）。矩阵里拆开记录，
+  不把镜像的 `memfabric: 1.3.1` 当成 Mooncake 的 memfabric 版本。
+- **检索隔离**：`/search` 增加 `repo`（逗号分隔多仓）；**未指定 → 可配置默认仓集合**
+  （不默认全量）；`all` 暂缓（CANN 量大、配额压不住，需另议）。不加 `related` 分组；
+  SKILL 引导 agent **先查版本矩阵，再按 repo 定向检索**，减少无关上下文。
+- **早期 Mooncake**：公开 release 镜像中 v0.11–v0.22 是**源码构建**（git clone 公开
+  `kvcache-ai/Mooncake` + cmake `-DUSE_ASCEND_DIRECT=ON`），v0.23+ 才是 PyPI
+  `mooncake-transfer-engine-npu`；公开镜像未见到"私仓 fork"，如指内部/0day 镜像需给 tag 再核。
 
-## 1. 事实核查（2026-12-22）
+## 1. 实证与范围
 
-### 1.1 仓库与平台
+### 1.1 平台与仓库
 
 | 项目 | 平台/仓库 | 观察 |
 |---|---|---|
-| Mooncake | GitHub `kvcache-ai/Mooncake` | C++ 为主，~83MB，41 个 tag，Releases 含 `v0.3.x` 与 `npu-v0.3.x`（NPU 专用 wheel 单独发版）；`v0.3.14.post1` 与镜像 build-info 吻合 |
-| memcache（mmc） | GitCode `Ascend/memcache` | C++，基于 MemFabric 的分布式 KVCache；11 分支、**16 tags**（`v1.0.1`…`v1.3.1`、`memcache_release_0.1.0`）、**39 issues/32 PRs**；PyPI 包 `memcache-hybrid`；GitHub `HMS-lab/memcache` 仅 15 issues、0 tag，**应以 GitCode 原仓为准** |
-| CANN | GitCode `cann` 组织 | 101 个仓、77.32K issues、170.06K PRs；核心仓：`hccl`/`hcomm`/`hixl`/`shmem`/`runtime`/`driver`/`ge`/`metadef`/`ops-nn`/`ops-math`/`ops-transformer`/`ops-cv`/`asc-devkit`/`pyasc`/`pypto`/`pto-isa`/`catlass`/`asc-tools`/`amct` 等；**需选定 repo 列表**，全组织采集不可行（仅评论一轮就 77k+ 调用，按 4000/h 要 19h+） |
+| Mooncake | GitHub `kvcache-ai/Mooncake` | C++ 为主，~83MB，41 tags；Releases 含 `v0.3.x` 与 `npu-v0.3.x`；`npu-v0.3.14.post1` 与镜像 build-info 一致 |
+| memcache | GitCode `Ascend/memcache` | C++，16 tags（`v1.0.1`…`v1.3.1`、`memcache_release_0.1.0`），39 issues/32 PRs；PyPI `memcache-hybrid`；依赖 `memfabric-hybrid` |
+| CANN | GitCode `cann` 组织 | 101 仓、77.32K issues/170.06K PRs；核心仓见 §1.3；需固定仓，不做全组织 |
+| memfabric | GitCode `Ascend/memfabric_hybrid` | PyPI `memfabric-hybrid`；MemCache 底座；Mooncake TENT 的 MemFabric transport 也 dlopen 它的 `libmf_smem.so`（需兼容 revision） |
 
-### 1.2 镜像里的直接版本证据（实测）
+GitCode 关键接口：`GET /repos/{o}/{r}/issues`（`state=all`、`sort=updated`、`since`、
+`page`、`per_page<=100`、`search`）；`/issues/{n}/comments`；仓库级
+`/issues/comments?since=`；`/issues/{n}/pull_requests` 与 `/pulls/{n}/issues`；
+`/pulls`（`state=all/open/closed/merged`、`since`、`sort=updated`）；`/tags`（name/commit
+date）；`/search/issues`。**无 timeline、无 v5 Releases**。PAT 必需（匿名实测 429；
+默认 400/分、4000/时）。代码用 git（`ls-remote`/浅克隆；archive URL 实测 404）。
 
-vllm-ascend 镜像在构建末尾运行 `tools/image_versions/collect.py`（vllm-ascend 仓内，
-schema v2），把快照写到镜像内 **`/usr/share/vllm-ascend/build-info.json`** 并打印到
-构建日志（README 明示：`docker run --rm --entrypoint cat "$IMAGE" /usr/share/vllm-ascend/build-info.json`）。
+### 1.2 镜像 build-info（矩阵主证据）
 
-实测 `ascend/vllm-ascend:v0.35.0rc1-a5`（manifest `sha256:458bf486…`）：build-info 位于
-最后一个 0.1MB 小层（`usr/share/vllm-ascend/build-info.json`），无需拉整镜像，内容含：
+vllm-ascend 构建末尾运行 `tools/image_versions/collect.py`，写
+`/usr/share/vllm-ascend/build-info.json`（schema v2）并打印到构建日志。实测
+`v0.35.0rc1` / `-a3` / `-a5` 的 build-info 都在最后 0.1MB 小层，无需拉整镜像，含：
 
-```json
-{"schema_version": 2, "build": {"dockerfile": "Dockerfile.a5"}, "architecture": "x86_64",
- "components": {
-   "cann": {"version": "9.3.0.P253"},
-   "vllm": {"version": "0.35.0+empty", "commit_sha": "4cc0dd4c…"},
-   "vllm_ascend": {"version": "0.35.0rc1", "commit_sha": "4ec48886…"},
-   "torch": {"version": "2.13.0+cpu"},
-   "framework_pt_adapter": {"version": "2.13.0.post1+dev20261216"},
-   "triton_ascend": {"version": "3.6.0+dev20261215"},
-   "mooncake": {"version": "0.3.14.post1"},
-   "memfabric": {"version": "1.3.1"},
-   "memcache": {"version": "1.3.1"},
-   "flash_linear_attention_npu": {"version": "26.11.0.dev20261210+…"},
-   "flash_attn_npu": {"version": "0.6.0.post2+…"},
-   "deep_gemm_ascend": {"version": "not found"}, …}}
-```
+- `cann 9.3.0.P253`、`vllm 0.35.0+empty`（commit `4cc0dd4c…`）、
+  `vllm_ascend 0.35.0rc1`（commit `4ec48886…`）、`torch 2.13.0+cpu`、
+  `framework_pt_adapter 2.13.0.post1+dev20261216`、`triton_ascend 3.6.0+dev20261215`、
+  `mooncake 0.3.14.post1`、`memfabric 1.3.1`、`memcache 1.3.1`、
+  `flash_linear_attention_npu 26.11.0.dev…`、`flash_attn_npu 0.6.0.post2+…`；
+  a5 额外 `deep_gemm_*`/`deep_ep_ascend`/`deep_select_ascend`/`deep_jit_cache_a5`
+  （部分 `not found`）；a3 history 有 `flashinfer-ascend-a3`。
+- 采集清单来自 `commands.json`；`probes` 含 `cann_version.py`、
+  `python_package_version.py`、`git_commit.sh`。
+- 旧镜像（如 v0.18.0/v0.22.1rc1/v0.23.0）**没有** build-info，需回退 history/env。
 
-`commands.json` 的采集清单：`cann`、`vllm`、`vllm_ascend`、`torch`、
-`framework_pt_adapter`（torch-npu）、`triton_ascend`、`mooncake`、`memfabric`、`memcache`、
-`flash_linear_attention_npu`，以及 Dockerfile 条件项 `flash_attn_npu`/`deep_gemm_*`/
-`deep_ep_ascend`/`deep_select_ascend`/`flash_mla_ascend`/`tile_kernels`/`deep_jit_cache_a5`。
+### 1.3 CANN 旧包 → 现仓映射与固定仓建议
 
-旁证：镜像 layer 的 pip 安装命令里也有精确 pin（如 layer 16：
-`pip install "mooncake-transfer-engine-npu===0.3.14.post1"`；`ASCEND_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi`），
-且层 tar 内存在 `*.dist-info/METADATA`（实测 `ml_dtypes-0.7.0.dist-info` 等）——即
-**PyPI 包版本可直接从层读出**。但 build-info 已是机器可读的聚合快照，优先级最高；
-dist-info/pip 命令作为兜底与校验。
-
-### 1.3 GitCode / AtomGit 接口与社区工具
-
-- 平台：`gitcode.com` 与 `atomgit.com` 互为入口；API host `api.gitcode.com` /
-  `api.atomgit.com`，前缀 `/api/v5`。PAT 在 AtomGit「个人访问令牌」创建；`Authorization:
-  Bearer`、`PRIVATE-TOKEN` 或 `access_token` 查询参数三选一。默认限流 **400/分、4000/时**；
-  公开读允许匿名但共享账号限流（实测无 token 直接 429 `p_repoRobot`），采集必须带 token。
-- 关键接口（均支持匿名读，带 token 更稳）：
-  - `GET /repos/{owner}/{repo}/issues`：`state=all|open|closed`、`sort=created|updated`、
-    `direction`、`since`（更新时间）、`updated_after/before`、`created_after/before`、
-    `labels`、`search`、`page`、`per_page<=100`；
-  - `GET /repos/{o}/{r}/issues/{n}/comments`；**`GET /repos/{o}/{r}/issues/comments`**
-    （仓库级评论，支持 `since`/分页，可大幅减少 N+1）；
-  - `GET /repos/{o}/{r}/issues/{n}/pull_requests`（issue 关联 PR）；
-    `GET /repos/{o}/{r}/pulls/{n}/issues`（PR 关联 issue）；
-  - `GET /repos/{o}/{r}/pulls`（`state=all|open|closed|merged`、`sort=updated`、`since`、
-    `page`/`per_page`）；`GET /pulls/{n}/comments`；
-  - `GET /repos/{o}/{r}/tags`（name/commit sha/date）；`GET /search/issues`（`q`、`repo`、
-    `state`，`per_page<=50`）；`GET /repos/{o}/{r}/contents/{path}`、tree/blob；
-  - **没有** GitHub 式 timeline / cross-referenced 事件接口，也没有 v5 Releases 列表；
-    → 图的 REFERENCES 改由正文引用 + 关联接口构建；日历由 tags（含 commit 日期）生成。
-- 代码：`git ls-remote --tags https://gitcode.com/Ascend/memcache.git` 与
-  `git clone` 公开仓均可用（实测）；web 的 ZIP/archive 链接需登录且限流
-  （`raw.gitcode.com/.../archive/refs/tags/v1.3.1.zip` 实测返回 404 页），**不要用
-  archive URL，改用 git 浅克隆/本地 bare 仓 `git archive`**。
-- 社区工具/skill（供借鉴，不建议作为采集运行时依赖）：
-  - **CANN 官方 skills** `gitcode.com/cann/cannbot-skills`：`infra/gitcode-toolkit`
-    （`references/gitcode-api.md` 22KB、`gitcode_client.py`、`fetch_pr_context.py`、
-    clone/checkout 约定）、`infra/gitcode-issue-gen`（提单/PR 关联、token/URL/回查
-    坑位）——是最贴近的参考，但面向"写"与单 PR 上下文；
-  - 官方 **`atomgit-cli/cli`**（npm `atomgit-cli`，命令 `gitcode`/`gc`，类 `gh`）：
-    `gitcode issue list -R o/r --json --paginate --per-page 100`、`pr list`、
-    `gitcode api ...`、`auth login`——适合快速验证/人工操作；
-  - 官方 MCP `gitcode-org-com/gitcode-mcp`（Go）、社区 `kylezhang/AtomGit-MCP-Server`、
-    `kaiyuanxiaobing/atomgit-mcp-server`、DSH 插件 `hust-open-atom-club/dsh-plugin-atomgit-cli` /
-    `xiongjiamu/dsh-atomgit`（atomgit skills + `ag-cli` + 平台托管 MCP）；Python SDK
-    `Trenza1ore/GitCode-API`（含 CLI/MCP）。
-  - 结论：**借鉴 `gitcode-toolkit` 的接口/鉴权/克隆约定，在仓内实现独立
-    `GitcodePuller`（REST + git）**；MCP 适合 agent 交互，不适合批量入库。
-
-## 2. 现有代码的两仓假设（改动依据）
-
-| 层 | 现状（file:line） | 多仓/GitCode 后果 |
+| 旧包 | 现仓（GitCode `cann/`） | 建议 |
 |---|---|---|
-| 组件推断 | `default_component_for_repo` 只认 vllm-ascend/cann/pytorch/vllm，其余回落 `owner-repo`（`components.py:64-77`） | `Ascend/memcache` → `ascend-memcache`；需显式 `component` + 规格 |
-| 版本提取 | 正文只提取 6 个组件（`components.py:13-28`）；标签版本正则只认 `0.x`（`github_pull.py:50`、`:1117-1123`） | memcache `1.x`、CANN `9.x`、Mooncake `0.3.x`/`npu-` 需补；CANN label 版本会丢 |
-| 日历/上界 | `_calendar_for` 只认两个 source_id 前缀（`search.py:381-397`）；`--all-repos` 只列两仓（`build_release_calendar.py:223-224`）；`maintain update` 不含日历 | 新仓无 `span_max`；GitCode tags 需生成日历 |
-| 配套矩阵 | vllm-ascend 行键 + 固定六列宽表（`companion.py:40-58`、`:74-80`）；来源仅 env/build history（`build_companion_matrix.py:177-246`、`:318-340`）；层只用于 fork SHA | 无法容纳新组件；看不到 build-info/dist-info；矩阵驱动下载（见 §5） |
-| 代码仓 | `VersionedCode` 路径半通用（`code_index.py:86-106`），但索引目录固定 `csrc`/`vllm_ascend`（`:67`、`:392-393`）；grep 只扫 `.py/.cpp`（`:341-343`）；构建脚本仅 GitHub zip（`build_code_snapshots.py:86`） | 新仓索引不到；GitCode 需 git 获取；C++ 覆盖弱 |
-| API/CLI | `api_code._code_index_for` 白名单仅两仓+fork/img（`api_code.py:45-47`）；`repo=all`/diff 前缀写死（`:91-99`、`:191-213`） | 新仓 503；`--repo` 需动态 |
-| 图 | 节点带 `repo`、跨仓 FIXES、日历扫描（`graph.py:105-110`、`:408-418`；`graph_rels.py:116-140`）；`_doc_id` 固定 `github:` 前缀（`graph.py:105-110`） | GitCode 源需 `gitcode:` 命名空间；无 timeline 需改用关联接口 |
-| 检索 | 过滤在召回后（`search.py:146`、`:534-558`）；`component` 兼任来源与主题；vllm 占存量 79% | 隔离不生效则误伤为空；跨仓淹没；"vllm-ascend 里的 Mooncake"归属问题 |
-| 标签 | 56 标签（40 domain/16 purpose），仅 5 篇 PDF 有标签；issue 不打标 | 不能当项目轴；新增主题需自动打标（后置） |
+| `hccl` | `cann/hccl`；相关 `hcomm`（通信域/资源管理）、`hixl`（单边通信）、`shmem`（共享内存）、`asc-comm` | **必选** `hccl`、`hixl`；`hcomm`/`shmem` 第二批 |
+| `hixl` | `cann/hixl`（PD 分离、RL 参数切换、单边 D2D/D2H/H2D） | **必选**（问题频发） |
+| `runtime` | `cann/runtime`（设备/流/内存、性能采集、算子 dump、日志）；`cann/driver` 驱动 | **必选** `runtime`；`driver` 按需 |
+| `opp` | 拆分：`ops-transformer`（attention/MoE）、`ops-nn`（matmul/activation）、`ops-math`（数学/转换）、`opbase`（算子基础框架/调度） | **必选** `ops-transformer`、`ops-nn`、`opbase`；`ops-math` 第二批 |
+| `opp_kernel` | 无独立仓；对应 `ops-*` kernel 实现 + `asc-devkit`（Ascend C） | 由 `ops-*` + `asc-devkit` 覆盖 |
+| `compiler` | 无独立开源仓（Bisheng 未开源）；相关 `ge`（图编译/执行）、`asc-devkit`（编译工具链）、`pypto`/`atvoss` | **建议** `ge` + `asc-devkit` |
+| `toolkit` | `asc-tools`（CPU 调试、ELF/源码检查）、`oam-tools`（故障信息收集、AI core error 分析、性能采集） | **建议** `asc-tools` + `oam-tools` |
+| `opensdk` | 无一对一；接口层散在 `asc-devkit`/`asc-comm`/`atvoss` | 首期不单独看护 |
+| `fwkplugin` | PyTorch 适配在 `Ascend/pytorch`（Ascend org）；`cann/tensorflow`/`torchtitan-npu` | 若允许跨 org，优先 `Ascend/pytorch`；否则首期不选 |
 
-## 3. 采集层：GitCode 适配
+**第一批建议（8 仓）**：`hccl`、`hixl`、`runtime`、`ge`、`ops-transformer`、`ops-nn`、
+`opbase`、`asc-devkit`。
+**诊断工具（2 仓，建议一起）**：`asc-tools`、`oam-tools`。
+**第二批候选**：`hcomm`、`shmem`、`metadef`、`ops-math`、`atvoss`、`catlass`、
+`Ascend/pytorch`（跨 org）。
+说明：CANN 无 `Ascend/cann` 单仓；`compiler`/`opp_kernel`/`opensdk`/`fwkplugin` 均无
+一对一现仓，按上表映射；最终名单需用 token 统计各仓 issues/PRs 后再冻结。
 
-新增 source type `gitcode`（`GitcodeSource`/`GitcodePuller`），与 GitHub 并列：
+### 1.4 多平台 CI 实证
 
-```json
-{"id": "memcache", "type": "gitcode", "repo": "Ascend/memcache",
- "token_env": "GITCODE_TOKEN", "component": "memcache",
- "include_prs": true, "fetch_comments": true, "max_issues": 0,
- "issue_state": "all", "deletion_policy": "keep", "enabled": true}
-```
+`vllm-ascend` 的 `schedule_image_build_and_push.yaml` 按平台矩阵构建：
+`Dockerfile`（A2）、`Dockerfile.openEuler`（A2 openeuler）、`Dockerfile.a3`、
+`Dockerfile.a3.openEuler`、`Dockerfile.a5`、`Dockerfile.a5.openEuler`、
+`Dockerfile.310p`、`Dockerfile.310p.openEuler`，suffix 分别为
+`''`/`openeuler`/`a3`/`a3-openeuler`/`a5`/`a5-openeuler`/`310p`/`310p-openeuler`；
+`_nightly_image_build.yaml` 按 `a2`/`a3`/`a5` 单独构建；镜像 tag 带平台后缀。
 
-- `source_id`：`gitcode:{owner}-{repo}:issue:{n}` / `:pr:{n}`；`extra.repo` 存
-  `owner/repo`；URL 用 `https://gitcode.com/{owner}/{repo}/issues/{n}`。
-- 拉取：复用 GitHub 的水位线/窗口/断点续传模型（`since` 按 updatedAt、`sort=updated`、
-  `direction=desc`）；issues 列表 `per_page=100`；PR 走 `/pulls`；评论优先用仓库级
-  `/issues/comments?since=`（按 `target` 归属 issue），必要时逐 issue 补；**不做 GraphQL**。
-- 关联：`issues/{n}/pull_requests` 与 `pulls/{n}/issues` 直接产出 FIXES 证据（优于
-  正文正则）；`fetch_timeline` 对 GitCode 无效，改为 `fetch_associations`（默认开）。
-- 限流与重试：401 换 token、429 读 `Retry-After`/指数退避；默认并发 1~2，按 400/分、
-  4000/时预算；全量回填按 repo 估算页数；CANN 先定 repo 清单。
-- 版本：`components.py` 增加 mooncake/memcache 规格；标签版本正则按组件选择
-  （vllm 系 `0.x`，memcache `1.x`，CANN `9.x`）；正文提取继续用组件别名。
-- 日历：GitCode 无 Releases API → `build_release_calendar` 增加 `--source gitcode`
-  路径，用 `/tags`（name + commit.date）生成 `release_calendar.{repo}.json`；
-  `classify_version` 识别 `rc/beta/pre`。
-- 图：`_doc_id` 支持源命名空间（`github:`/`gitcode:`）；跨仓引用需解析 host
-  （`gitcode.com/cann/hccl#123` vs GitHub），同仓 refs 沿用当前 repo；FIXES 由关联
-  接口 + 正文共同产出；MERGED_IN 用 PR 所属仓日历（GitCode 日历来自 tags）。
-- 范围建议：先接 `Ascend/memcache`（39 issues/32 PRs）与 Mooncake（GitHub）；CANN 先选
-  与 vllm-ascend 故障域最相关的 6~10 个仓（如 `hccl`/`runtime`/`ge`/`ops-transformer`/
-  `ops-nn`/`asc-devkit`/`hixl`/`shmem`），其余按需扩；全组织 77k issues 不作为首期目标。
+实测同版本 `v0.35.0rc1`（Dockerfile）、`-a3`、`-a5`：
+- **核心组件版本一致**（cann/vllm/vllm_ascend/torch/torch-npu/triton/mooncake/memfabric/
+  memcache/flash-linear-attention/flash-attn）；
+- **平台专属项不同**：a5 有 `deep_gemm_*`/`deep_ep_ascend`/`deep_select_ascend`/
+  `deep_jit_cache_a5`，a3 有 `flashinfer-ascend-a3`（history 可见），FLA 包按
+  `flash-linear-attention-npu-a2/a3/a5` 区分。
+→ 多平台 tag 差异**实证存在**；矩阵必须按镜像/tag 存行，平台缺失不互填。
 
-## 4. 项目/仓库维度与检索隔离
+### 1.5 早期 Mooncake 安装方式（实证）
 
-### 4.1 模型
+公开 release 镜像 history：
+- `v0.18.0`、`v0.22.1rc1`：`git clone --depth 1 --branch ${MOONCAKE_TAG}
+  https://github.com/kvcache-ai/Mooncake /vllm-workspace/Mooncake` +
+  `mooncake_installer.sh` + `cmake .. -DUSE_ASCEND_DIRECT=ON` + `make install`；
+  `MOONCAKE_TAG=v0.3.9`（更早 v0.11–v0.17 为 v0.3.7.post2/v0.3.8.post1）。
+- `v0.23.0`：`pip install mooncake-transfer-engine-npu==0.3.11.post1`。
+- `v0.35.0rc1`：`pip install mooncake-transfer-engine-npu===0.3.14.post1`。
+- `v0.9.x`/`v0.10.x` Dockerfile 未出现 mooncake。
 
-- 新增 **`repo`**（外部命名，= 来源项目/仓库；内部可叫 `project`）：`vllm-ascend` /
-  `vllm` / `mooncake` / `memcache` / `cann-*`（CANN 多仓时用 repo 全名或 `cann/hccl`
-  规范 id）。来源文档写 `extra.repo_id`，`ingest` 落 `docs.repo` + chunk meta +
-  LanceDB 列；存量从 `source_id` 回填（`github:`/`gitcode:` 前缀 → source 配置）。
-- `component` 继续做**主题/组件**（版本上下文、companion）；`repo` 做**来源/范围**。
-  文档可同时 `repo=vllm-ascend, component=vllm-ascend`，Mooncake 相关问题在 vllm-ascend
-  仓里的归属仍是 `repo=vllm-ascend`；Mooncake 仓文档 `repo=mooncake`。
-- 兼容：旧 `component` 硬过滤语义不变；`component:version` 前缀照旧；文件型文档
-  `repo=""`（不进 repo 过滤）。
+结论：**"早期不是 PyPI、而是源码构建"属实**；但公开镜像里 clone 的是**公开**
+`kvcache-ai/Mooncake`（不是私仓 fork）。若内部/0day 镜像用了 fork 私仓，请给 tag/URL，
+矩阵记录 `install_method=source`、`source_url`、`MOONCAKE_TAG`。旧镜像无 pip dist-info，
+build-info 的 mooncake probe 会 `not found`，版本只能来自 history。
 
-### 4.2 接口：显式隔离（推荐）
+## 2. 检索隔离（最终口径）
 
 ```text
-POST /search   repo: str = "all"        # "all" | 单个 repo id | 逗号分隔多仓
-               related: bool = false    # 指定 repo 时，另附相关仓分组
-               component / filters.component 语义不变
-               返回 repo、repo_counts（可选）、related_repos（related=true 时）
-POST /signature-search、GET /title   增加 repo（默认 all）
-GET  /repos（新）  列出 repo 及文档数、版本/日历状态、相关仓
-GET  /version、/companion、/tags     支持 repo/组件；/reference 可忽略 repo（doc_*）
+POST /search   repo: str | None      # 逗号分隔多仓；省略 → search.default_repos
+               component / version / filters 语义不变
+               返回每条结果的 repo、日期；响应带 scope.repos
 ```
 
-**语义（按你的方向）**：
+- **未指定 `repo`** → 使用配置 `search.default_repos`（默认集合，另行讨论；建议先
+  `["vllm-ascend"]`）。**不默认全量**。
+- **`repo=a,b`** → 严格只查这些仓（逗号分隔）；召回侧下推（LanceDB repo 列 + FTS JOIN
+  docs 前置过滤），零结果提示换仓。
+- **`all`**：暂缓。CANN issues/PRs 量大，配额压不住；需要时可做成显式 fan-out + 每仓
+  上限/截断，另行设计。
+- **不加 `related`**：避免隐式跨仓污染；跨仓问题由 agent 通过矩阵/多仓列表显式选择。
+- **提示词引导**：SKILL 流程改为"先查版本矩阵（`companion`/`version`/`matrix`）确定
+  组件与版本 → 再按 `repo` 定向 `search`"；例如 vllm-ascend 版本 → 矩阵看到 mooncake/
+  memcache/cann 版本 → 决定是否加 `repo=mooncake,...`。
+- `repo` 命名：`vllm-ascend`、`vllm`、`mooncake`、`memcache`、`cann/hccl` 等；与
+  `code --repo`、`/repos` 共用同一套 id（存储路径做安全 slug）。
+- 结果日期：`/search` 已有 `created_at`/`resolved_at`，补 `updated_at` 与 `repo`；
+  `/code/*` 返回 `version`、`commit`、`date`；`/version`/`/companion` 返回发布/镜像日期。
+- 隔离前提：`repo`/`component` 结构化列 + 回填 + 下推（旧库扩容兜底）。
 
-- `repo` 省略或 `all` → 全仓检索（现状 + 结果带 repo 字段）；可选
-  `retrieval.repo_quota`/`diversify` 防 vllm 占满 top_k。
-- `repo=vllm-ascend` → **严格只查该仓**；显式、可预期、无跨仓串味；召回侧下推。
-  零结果时提示"移除 repo 或加 related"。
-- 跨仓根因：`repo=vllm-ascend --related`（相关仓命中放独立 `related_repos` 分组，
-  不混入主列表）或 `repo=vllm-ascend,mooncake` 多仓；**不默认自动混入**。
-- 自然语言里的项目词只做 `detected_repos` 提示，不自动隔离（"Mooncake" 可能是
-  Mooncake 仓，也可能是 vllm-ascend 的 Mooncake Connector）。
-- `component` 与 `repo` 可叠加：先按 repo 限定范围，再按 component 主题/版本；查询
-  前缀 `vllm-ascend:0.23.0` 仍按 component 硬过滤（兼容旧行为），若同时传 repo 则两者
-  都生效。
+## 3. 版本矩阵（依赖查询表）
 
-**为什么建议隔离**：当前 vllm 占存量 79%，`component` 过滤又在召回后；不隔离/不下推时
-新仓必被淹没、显式过滤会"误伤为空"。显式 repo 让 agent/用户可先定位"哪一侧的问题"，
-再用 related/多仓补跨仓根因；代价是可能漏跨仓证据，用 `--related` 与 skill 引导兜底。
+### 3.1 规则
 
-**前提**：`repo` 过滤必须召回侧下推（LanceDB `repo` 列 + FTS JOIN docs 前置过滤；
-旧库扩容兜底 + 回填脚本），否则隔离本身会引入召回不足。`repo` 与 `component` 两个
-结构化列都建议建；`filters` 其他键保持现有后过滤。
+1. **build-info 优先且权威**：有 build-info 的镜像，只填其中出现的组件；`not found`/
+   缺失 → 缺失（null），**不跨平台、不用 env/history/其他镜像回填**。
+2. **旧镜像回退**（无 build-info）：env/build history → release notes/requirements →
+   人工；`evidence` 标注来源；源码构建的 mooncake 取 history `MOONCAKE_TAG` +
+   `source_url`，不用 pip 包名硬套。
+3. **行 = 镜像/tag**：`platform`/`dockerfile`、`image_created`、`tag`、`image_digest`；
+   同版本多平台各自成行，不合并；查询按 vllm-ascend 版本返回平台行/聚合视图。
+4. **组件键**：`cann`、`vllm`、`vllm_ascend`、`torch`、`torch_npu`、`triton_ascend`、
+   `mooncake`、`memfabric_hybrid`（build-info 的 `memfabric` 字段；**不叫 mooncake 的
+   memfabric**）、`memcache`、`flash_*`、`deep_*` 等；保留旧固定列兼容。
+5. **版本规范化**：去 `+local`（`0.35.0+empty`→`0.35.0`、`2.13.0+cpu`→`2.13.0`），
+   保留 raw；CANN `9.3.0.P253`、`9.3.0-beta.2` 保留；`v0.3.14.post1` 保留。
+6. **反查**：`companion?component=mooncake&version=0.3.14.post1` → 含该版本的
+   vllm-ascend 镜像行；`/matrix` 返回通用 components + evidence。
+7. **memfabric 拆分**：`memfabric_hybrid`（包 `memfabric-hybrid`，MemCache 底座）与
+   Mooncake TENT 的 MemFabric Transport 分开；后者是 Mooncake 的 transport 选项，
+   依赖兼容的 `libmf_smem.so`，A3 旧镜像实际 `-DUSE_ASCEND_DIRECT=ON`（HIXL），
+   不能把 `memfabric: 1.3.1` 当作 Mooncake 的 memfabric 版本。若 A3 有独立/定制
+   memfabric 包，作为独立键并记录证据（待确认具体包名/镜像 tag）。
 
-### 4.3 版本与置信度
+### 3.2 维护
 
-- `target_version` 只作用于同 repo 文档；禁止跨版本线回退；`version_sigma`/
-  `half_life_days` 可做项目级覆盖（先共用，后校准）。
-- 日历按仓（GitHub Releases / GitCode tags）生成；`_calendar_for` 改为从 `repo_id`
-  解析；`maintain update` 加日历步。
-- `reliability` 共用；repo 匹配用隔离/分组表达，不进 `w_rel`；`w_hist` 按 `doc_id`
-  已隔离。
-- 标签仍作主题补充（Mooncake/KV transfer/CANN/HCCL）；issue 自动打标后置。
+- `fetch_image_config` 增取 build-info：manifest → config/history → 定位
+  `collect.py` 层（或末尾小层）→ 读 0.1MB 层 tar；按 manifest digest 缓存。
+- `build_rows`：build-info 填 `components`；无 build-info 走旧回退；gap 报告区分
+  "旧镜像无 build-info"与"build-info 明确 not found"。
+- 矩阵不再驱动 `build_*_snapshots` 的版本选择；只服务依赖查询/版本对照。
 
-## 5. 版本矩阵：改为依赖查询表
+## 4. 代码缓存：偏全量 + `main` + 日期
 
-### 5.1 定位变化
+- `code.repos[]`：`id`、`host`、`repo`、`component`、`versions_policy`
+  （`release`/`release+rc`/`curated`）、`main_ref`、`index_dirs`、`exclude_dirs`、
+  `extensions`、`max_total_mb`。
+- **版本策略（按确认）**：
+  - `vllm-ascend`：**release + rc**（看护 rc；排除 nightly/dev；repo tags 实测 57）；
+  - `vllm`：**只 release**（实测 233 tags，release-like ~101；预算/上限另行确认）；
+  - Mooncake：**只 release**（41 tags；含 `npu-v*.post*`，`.post` 算 release）；
+  - memcache：**只 release**（16 tags，`v1.0.1`…`v1.3.1`）；
+  - CANN 固定仓：**只 release**（排除 rc/beta/pre；按仓 tags 统计）；
+  - 0day fork/img 命名空间保留现状，不并入 repo 全量。
+- **`main` 分支**：每个 repo 维护默认分支快照（`main` 或 `master`；快照键可用
+  `main` 别名 + meta 记实际分支）；每次更新刷新 HEAD；`code --version main` 可查；
+  用于验证 vllm-ascend 未合入 PR/最新代码。
+- **日期返回**：
+  - tag 快照：`date` = release 发布日期（GitHub）或 tag/commit 日期（GitCode）；
+  - `main` 快照：`date` = HEAD commit 日期，`commit` = sha；
+  - `/code/versions` 返回 `versions:[{version,date,commit}]` + `branches:[{name,commit,
+    commit_date,is_default}]`；`/code/search`、`/code/file`、`/code/diff` 返回
+    `version`/`commit`/`date`；
+  - 文档/issue 检索已有 `created_at`/`resolved_at`，补 `updated_at`/`repo`。
+- **获取**：GitHub 用 codeload zip（tag/分支）；GitCode 用 `git ls-remote` + 浅克隆
+  （`--depth 1 --branch <tag>` 或本地 bare 仓 `git archive`）；不用 GitCode archive URL。
+- **索引**：repo profile 化 `index_dirs`/`extensions`；grep 补 `.h/.hpp/.cc/.cxx/.c/.rs`；
+  C++ 报错字面量/环境变量模式按 profile 配；CANN 仓按目录收敛；符号表按仓隔离。
+- **API/CLI**：`code --repo <id>`、`code --version main`、`code-versions` 带日期；
+  `_code_index_for`/`repo=all`/diff 前缀动态。
 
-旧：矩阵（vllm-ascend 镜像）→ 决定拉哪些 vllm/fork/镜像代码版本。
-新：**各仓代码偏全量缓存，矩阵只回答"哪些版本配套/依赖"**。好处：矩阵缺行/滞后不再
-导致源码缺失；全量缓存覆盖未入矩阵的版本；矩阵可专注做证据与反查。
+## 5. 采集实现（GitCode）
 
-### 5.2 证据链（优先级从高到低）
+- 新 source type `gitcode`：`id`、`repo: "Ascend/memcache"`、`token_env: GITCODE_TOKEN`、
+  `component`、`include_prs`、`fetch_comments`、`issue_state`、`deletion_policy`。
+- `source_id`：`gitcode:{owner}-{repo}:issue:{n}` / `:pr:{n}`；图 `_doc_id` 支持源前缀；
+  跨仓引用解析 host。
+- 增量：`sort=updated&direction=desc&since=...` 窗口 + 水位线；评论用仓库级
+  `/issues/comments?since=`（按 `target` 归属），必要时逐 issue 补；PR 用 `/pulls`；
+  FIXES 用 `/issues/{n}/pull_requests` + `/pulls/{n}/issues` + 正文；无 timeline →
+  REFERENCES 由正文/关联构建。
+- 限流：PAT、400/分、4000/时；401 换 token、429 退避；CANN 固定仓。
+- 日历：GitCode `/tags`（commit date）生成；GitHub Releases 照旧；`main` 日期来自 git。
+- 范围：先接 `Ascend/memcache`、Mooncake；CANN 按 §1.3 固定仓。
 
-1. **镜像 build-info.json**（首选）：`/usr/share/vllm-ascend/build-info.json`，schema v2，
-   含各组件 version/commit_sha（实测覆盖 cann/vllm/vllm_ascend/torch/torch-npu/
-   triton/mooncake/memfabric/memcache/flash-*/deep-*）。取法：manifest → config/history →
-   定位含 `collect.py` 的层（或扫描末尾小层）→ 取 0.1MB 层 tar 读文件；**无需拉整镜像**，
-   缓存按 manifest digest。`docker run --rm --entrypoint cat` 可作人工兜底。
-2. **镜像层包元数据**：`*.dist-info/METADATA`、pip 安装命令中的 `pkg===ver` pin
-   （实测 `mooncake-transfer-engine-npu===0.3.14.post1`）；用于无 build-info 的旧镜像与
-   交叉校验。
-3. 现有 env / buildkit history（`CANN_VERSION`、`VLLM_TAG`、`VLLM_REPO`/`COMMIT`）：
-   旧镜像兜底；精度低于 build-info（如 env `9.3.0` vs build-info `9.3.0.P253`）。
-4. GitHub/GitCode release notes、repo requirements/pyproject（vllm-ascend 的
-   requirements 对 vllm/torch 的约束）：无镜像证据时的兼容关系来源。
-5. 人工覆盖（保留 `source` 字段，标注证据来源）。
-
-### 5.3 矩阵模型
-
-- 行：镜像/tag（含 `dockerfile`/`platform`、`image_digest`、`image_created`），主键仍可
-  按 `vllm-ascend` 版本聚合；保留旧固定列（vllm/cann/pytorch/...）供旧客户端。
-- 新增通用 **`components: {name: {version, raw_version, commit_sha}}`** 与
-  `evidence: [...]`/`confidence`；`CompanionRow` 加可选字段，`_iter_versions` 遍历
-  固定列 + 通用 map；未知组件不再静默丢弃。
-- 版本规范化：去 `+local`（`0.35.0+empty`→`0.35.0`、`2.13.0+cpu`→`2.13.0`）、保留
-  `raw_version`；CANN `9.3.0.P253`、`9.3.0-beta.2` 保留；`torch-npu 2.13.0.post1+dev…`
-  保留可比较核心。
-- 反查：`companion?component=mooncake&version=0.3.14.post1` → 含该版本的
-  vllm-ascend 行；`/matrix` 返回通用 components；`/version` 按 repo 读日历。
-- 构建器：`fetch_image_config` 增取 build-info；`build_rows` 以 build-info 为主填
-  `components`，旧字段回退；gap 报告区分"缺 build-info 的旧镜像"与"build-info 标 not
-  found"；`--refresh-cache` 按 manifest 缓存。fork SHA 仍可保留镜像层扫描（特殊路径）。
-- 行粒度：同一 vllm-ascend 版本有 a2/a3/a5/openeuler 多 tag，build-info 可能不同
-  （flash-attn/deep-* 平台项）；建议存平台维或每 tag 一行、查询时按版本聚合，避免
-  用一个平台代表全部。
-
-## 6. 代码缓存：偏全量 + repo profile
-
-### 6.1 策略
-
-- `code.repos[]` 每项：`id`、`host`（`github`/`gitcode`）、`repo`、`component`、
-  `versions_policy`（`all_tags`/`all_releases`/`recent:N`/`curated`）、`versions`、
-  `index_dirs`、`exclude_dirs`、`extensions`、`symbol_rules`、`max_total_mb`。
-- 参考规模（2026-12-22 实测 tag 数）：vllm-ascend 57、Mooncake 41、memcache 16、
-  vllm 233；release-like 分别约 7/16/16/101（rc/post 多）。"偏全量"建议：
-  - vllm-ascend：全部 tag（~57，历史体量小）；
-  - Mooncake：全部 tag（41，含 `npu-v*`；仓库 ~83MB）；
-  - memcache：全部 tag（16，小）；
-  - vllm：先全部 release + 最近 N 个 rc，或全量 233（需评估磁盘/时间预算）；
-  - CANN：按选定 repo，全部 release tag 或最近 N；全组织不做；
-  - fork/img 0day 命名空间保留现状（矩阵/镜像驱动），不并入 repo 全量。
-- 存储：`data/code/repos/{id}/`（vllm-ascend 根、vllm 旧目录保留兼容）；zip/tar +
-  `index.sqlite3` + `symbols.json`；快照按需解压，或"解压→索引→清理快照"省盘；
-  设每仓 `max_total_mb`/版本上限与清理策略；索引构建幂等。
-- 版本来源：GitHub tag zip（codeload）或 release asset；GitCode 用
-  `git ls-remote --tags` + 浅克隆（`git clone --depth 1 --branch <tag> --single-branch`）
-  或本地 bare 仓 + `git archive`；不使用 GitCode archive URL（实测 404/限流）。
-  memcache/CANN 的日历也由 tags 生成。
-- 全量后，`code --version` 可查任意 tag；矩阵只用于回答"这个 vllm-ascend 版本配套哪些
-  组件版本"。
-
-### 6.2 代码检索与索引
-
-- `VersionedCode` 按 repo profile 取 `index_dirs`/`extensions`；默认 `grep` 补
-  `.h/.hpp/.cc/.cxx/.c/.rs`；C++ 符号/报错字面量增强（`LOG(ERROR)`/`TORCH_CHECK`/
-  `ACL_LOG`/`throw`）；环境变量/算子模式按 profile 配（`MOONCAKE_*`、`ASCEND_*`、
-  `CANN_*`、`MEMCACHE_*`、`HCCL_*`）。
-- CANN 大仓按 `index_dirs` 收敛（如 `hccl`/`runtime`/`ops-transformer` 核心目录），
-  避免全仓索引；C++ 语义级索引（ctags/tree-sitter/clangd）按需后置。
-- 符号表按仓隔离（带 repo 标记）；`symbols.json` 先保留 vllm-ascend 主表；新仓表先
-  服务 `code`，再评估是否进签名提取。
-- API/CLI：`api_code` 白名单/`repo=all`/diff 前缀动态；`code --repo <id>`；help 同步。
-
-## 7. 图与日历
-
-- 图结构已支持多仓；补：GitCode 源命名空间（`_doc_id` 带 host）、关联接口 FIXES、
-  GitCode tags 日历、`build_graph` 传 `cfg` 日历、`Version` 节点加 repo/domain
-  （防同名版本混节点）、客户端简写映射从 repo 表生成。
-- GitCode 无 timeline：REFERENCES 从正文引用（同仓/跨仓/URL）+ issue↔PR 关联构建；
-  完整度低于 GitHub timeline，需在图文档注明。
-- 日历：GitHub 走 Releases API；GitCode 走 tags（commit date）；无日历仓 `w_ver`
-  退化为无上界，不误读其他仓日历。
-
-## 8. 分阶段与工作量（修订）
+## 6. 分阶段（修订）
 
 | 阶段 | 内容 | 估算 |
 |---|---|---|
-| P0 平台与项目底座 | `GitcodePuller` + source type（issues/PR/评论/关联/tags 日历）；repo 字段与回填；`_calendar_for` 通用化；`components` 规格；检索 `repo` 参数（先下推后过滤兜底）；`/repos`；skill `--repo` | 6~9 人日 |
-| P1 检索隔离与质量 | LanceDB/FTS 的 repo+component 下推与回填；`related` 分组、配额/检测；版本隔离；`/version`/`/signature-search`/`/title`/`/tags` repo 支持 | 5~8 人日 |
-| P2 代码全量缓存 | repo profile；GitHub zip + GitCode git 抓取；版本策略/预算/清理；索引目录与 C++ 基础增强；API/CLI 动态化；符号表隔离 | 5~8 人日 |
-| P3 矩阵证据化 | build-info 抓取与解析；通用 components/证据/反查；`companion`/`/matrix`/`/version` 扩展；旧镜像回退 | 3~5 人日 |
-| P4 可选 | CANN 范围扩展、issue 自动打标、项目级置信度参数、C++ 语义索引、GitCode 关联完善 | 按需 |
+| P0 | GitcodePuller + 固定 CANN 仓 + memcache/Mooncake；repo 字段/回填；`repo` 逗号隔离 + 默认仓配置；SKILL 先矩阵后检索；`main` 快照与日期 | 6~9 人日 |
+| P1 | 召回下推（repo/component 列 + FTS JOIN + 回填）；`/repos`；`/code/*` 日期/分支；`/version`/`/signature-search`/`/title` repo 支持 | 5~8 人日 |
+| P2 | repo profile 全量缓存（release/rc 策略、GitHub zip/GitCode git、预算/清理）；CANN 仓索引收敛；C++ 基础增强；符号表隔离 | 5~8 人日 |
+| P3 | build-info 矩阵（抓取/通用 components/证据/反查/平台行）；旧镜像回退；memfabric 拆分；`companion`/`/matrix` 扩展 | 3~5 人日 |
+| P4 | 第二批 CANN 仓、issue 自动打标、C++ 语义索引、`all` 可行性 | 按需 |
 
-不含：三仓全量 issue/评论回填与嵌入时间、CANN 全组织、大仓磁盘扩容。
+## 7. 待确认
 
-## 9. 开工前必须确认
+1. CANN 固定仓名单（§1.3 第一批 8 + 诊断 2 是否同意；`hcomm`/`shmem`/`Ascend/pytorch` 是否进第二批）。
+2. `search.default_repos` 默认值（建议 `["vllm-ascend"]`；`vllm` 是否默认带上）。
+3. vllm release tags 全量（~101）还是最近 N；磁盘/时间预算。
+4. A3 "两个 memfabric" 的具体包名/镜像 tag（若指独立/定制 lib，作为新组件键记录）。
+5. 旧镜像/内部镜像是否确实存在 Mooncake 私仓 fork（给 tag/URL；公开镜像未见到）。
+6. 矩阵平台行是否按镜像 tag 一行（建议），以及 rc 镜像是否也入矩阵（建议入）。
 
-1. **CANN 范围**：`cann` 组织 101 仓，首期选哪些 repo（建议按 vllm-ascend 故障域先选
-   6~10 个：hccl/runtime/ge/ops-transformer/ops-nn/asc-devkit/hixl/shmem 等）？是否接受
-   只采选定仓的 issues/PR/tags？
-2. **memcache**：确认以 GitCode `Ascend/memcache` 为源（非 GitHub 镜像）；是否同时采
-   `Ascend/memfabric_hybrid`（memcache 依赖）？
-3. **全量缓存预算**：vllm 233 tags 是否全量（或 release+最近 N）？磁盘/时间上限？
-   CANN 大仓是否只缓存选定目录/版本？
-4. **矩阵粒度**：同一 vllm-ascend 版本多平台 tag（a2/a3/a5/openeuler）是否分行保存？
-   旧镜像（无 build-info）是否继续用现有启发式？
-5. **检索隔离细节**：`repo` 命名用 `vllm-ascend`/`mooncake`/`cann/hccl` 还是全仓 slug？
-   `related` 默认关是否可接受？`all` 时是否需要每仓配额？
-6. **验收查询**：如 `vllm-ascend:0.23.0 PD 分离 KV transfer 超时`、`mooncake 0.3.14
-   transfer engine RDMA timeout`、`memcache DRAM_cache OOM`、`CANN 9.3.0 hccl timeout`。
+## 8. 风险
 
-## 10. 风险
-
-- CANN 组织规模大（77k issues/170k PRs）、仓库多，范围不清会拖垮采集与索引；
-- GitCode 无 timeline、无 v5 Releases：图引用与日历完整度弱于 GitHub；评论需验证
-  `target` 结构与 PR 评论是否包含在 issue comments 中；
-- 全量缓存磁盘/时间：vllm 233 tags、Mooncake 41 tags、CANN 大仓需预算与清理；
-- 隔离若不做召回下推会"误伤为空"；`related` 默认关可能漏跨仓根因，需 skill 引导；
-- 矩阵 build-info 仅新镜像有；旧镜像回退会保留旧误差；平台差异需行粒度；
-- 版本线混杂（vllm 0.x、memcache 1.x、CANN 9.x、Mooncake 0.3.x/npu-v）——禁止跨线
-  比较；版本规范化要保留 raw。
+- CANN 固定仓 issues/PRs 仍需先统计（org 77k/170k，10 仓可能 7k~17k+）；
+- GitCode 无 timeline/Releases：REFERENCES 与日历完整度弱于 GitHub；
+- 早期源码构建的 Mooncake 无 dist-info；矩阵必须按 history 证据回退，不能硬套 PyPI；
+- 多平台 build-info 平台专属项不同，聚合会失真；必须按镜像/tag 存行；
+- `main` 快照与 tag 快照需区分日期语义（commit date vs release date）；
+- 默认仓配置不当会让 agent 漏掉 vllm/CANN 问题；靠矩阵先行 + 显式 repo 列表兜底。
