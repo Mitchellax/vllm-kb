@@ -21,6 +21,26 @@ skill（`skills/vllm-kb/client.py`，零依赖标准库实现）是 AI 助手使
 尾部附最多 3 条"相关案例"——独立分组返回，不占主列表席位（阈值与配额可在
 config 调整或整体关闭）。
 
+## 多仓隔离（repo）
+
+多项目接入后，`search` / `signature` / `title` 增加 `--repo`（逗号分隔多仓，如
+`--repo vllm-ascend,mooncake`）：
+
+- **不传 `--repo`**：只查服务端 `retrieval.default_repos`（默认 `["vllm-ascend"]`），
+  **不会全仓检索**；显式 `--component vllm` / `--component mooncake` 等会按组件
+  推断对应仓库（`vllm`、`mooncake`、`cann` 固定仓、`pytorch-ascend` 等）；
+- **传 `--repo`**：严格只查指定仓库，召回侧下推（旧库未回填 repo 列时退化为扩容
+  召回 + 后过滤）；零结果时换仓或去掉 `--repo` 再试；
+- **`all` 暂缓**：CANN 的 issue/PR 量大，默认不支持；需服务端
+  `retrieval.allow_all_repos=true` 才允许；
+- 手册等 `doc_*` 文档没有仓库归属，不参与 repo 隔离（`reference` lane 不受影响；
+  `title` 查手册仍可命中）；
+- 跨仓排查先查版本矩阵（`version` / `companion` / `matrix`）确认依赖版本与相关
+  仓库，再用逗号多仓定向检索；不要默认全仓扫，避免无关上下文污染。
+
+新增仓库/回填：`/repos` 可看配置来源、文档数与默认仓；旧库升级后运行
+`python scripts/backfill_repo.py` 回填 `docs.repo` 与向量表 repo 列。
+
 ## 命令一览
 
 | 命令 | 用途 | 查什么 |
@@ -41,6 +61,7 @@ config 调整或整体关闭）。
 
 ```bash
 python skills/vllm-kb/client.py search "vllm-ascend:0.23.0 GLM5.1 PD分离P节点挂死"
+python skills/vllm-kb/client.py search "PD 分离 KV transfer 超时" --repo vllm-ascend,mooncake
 python skills/vllm-kb/client.py signature "halMemCreate failed drvRetCode=6, kernel_name=DispatchFFNCombine"
 python skills/vllm-kb/client.py code DispatchFFNCombine --version v0.23.0rc1
 python skills/vllm-kb/client.py graph chain vllm-ascend#10700
@@ -49,7 +70,8 @@ python skills/vllm-kb/client.py reference "npu-smi info" --device "800I A2"
 
 ## 推荐排查顺序
 
-信息充分时直接 `signature`；信息模糊时先 `context` 或 `search` 探路，再问清
+信息充分时直接 `signature`；信息模糊时先 `context` 或 `search` 探路（先查版本矩阵确定
+组件/版本/仓库），再问清
 版本后用 `code` / `graph` 深入；查资料（机型命令、规格、手册定义）直接
 `reference`。一次完整的排查链路通常是：`context`（库里有什么能力）→
 `signature`（现场报错）→ `search`（语义近似）→ `version`（版本形态）→

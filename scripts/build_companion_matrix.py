@@ -18,6 +18,18 @@
 自动无法确定的（npu-driver 等）→ 告警并留空，人工修复：
 人工已填写的字段优先保留（merge 时手工非空替换，自动只填空字段）。
 
+镜像 build-info（矩阵主证据，P0 多项目扩展）：
+  vllm-ascend 镜像构建末尾写 `/usr/share/vllm-ascend/build-info.json`（schema v2），
+  位于 manifest 末尾的小层（实测 ~0.1MB）。`fetch_build_info` 按 manifest digest
+  缓存原始快照（data/cache/build_info.json，--refresh-cache 强制刷新），通过
+  config history 的 `collect.py` 层定位（回退：从末尾扫描 size<5MB 的层），
+  只下载该层 blob 并解析 tar 内 JSON，无需拉整镜像。
+  **有 build-info 的镜像只填 build-info 中出现的组件**；`not found`/缺失即缺失，
+  不跨平台、不用 env/history/release/requirements 回填。组内多平台 tag 的
+  build-info 不同时，保留按 base version 的聚合行，并写 `platforms` 覆盖每个 tag。
+  旧镜像（无 build-info）才走 env/buildkit/release/requirements 回退；其中源码
+  构建的 mooncake 从 history `MOONCAKE_TAG` + clone URL 提取（install_method=source）。
+
 torch / pytorch-ascend：requirements.txt 提取（本地快照 zip 优先——54 个版本逐
 tag 走 GitHub API 会撞未认证限流 60 次/小时；快照由 build_code_snapshots 预拉，
 同源同内容），快照未预存的 tag 走 GitHub API 兜底（结果跨运行缓存，tag 内容
@@ -31,6 +43,8 @@ tag 走 GitHub API 会撞未认证限流 60 次/小时；快照由 build_code_sn
   github_tag_commits.json   tag → commit SHA + 日期（tag 指向的 commit 不可变，永久有效）
   image_config.json         镜像 config 探测结果（键=manifest_digest，内容寻址：
                             digest 不变 = env/history 提取结果不变；tag 重推自动 miss）
+  build_info.json           镜像 build-info 原始快照（键=manifest_digest；内容寻址：
+                             失败不写/不覆盖旧值；tag 重推自动 miss）
 缓存消除三类重复网络成本：镜像 config 逐组探测（无缓存时一次整跑 ~85 分钟的大头）、
 fork 层 75MB 下载（业务环境慢链路上分钟级）与
 GitHub API 用量（releases ~6 请求 + requirements ~40 请求/次 → 命中后 0）。
@@ -95,6 +109,50 @@ _UPSTREAM_VLLM_RE = re.compile(
 )
 _VLLM_ANY_RE = re.compile(r"(?i)\bvllm\s+v?(\d+\.\d+(?:\.\d+)?)")
 _BASE_VERSION_RE = re.compile(r"^v?(\d+\.\d+(?:\.\d+)?)")
+
+# ---- build-info（镜像构建末尾 /usr/share/vllm-ascend/build-info.json，schema v2）----
+# 快照形态：{"schema_version": 2, "build": {"dockerfile": "Dockerfile.a5"},
+#            "architecture": "x86_64", "components": {"cann": {"version": ...}, ...}}
+_BUILD_INFO_PATH = "usr/share/vllm-ascend/build-info.json"
+_BUILD_INFO_SCHEMA = 2
+_BUILD_INFO_SMALL_LAYER = 5 * 1024 * 1024   # 末尾小层扫描上限（build-info 层 ~0.1MB）
+# build-info 中探针未取到的哨兵值（collect.py: 退出码 3 -> "not found"；其他失败 -> "unknown"）
+_BUILD_INFO_MISSING = {
+    "", "not found", "not_found", "notfound", "unknown",
+    "n/a", "na", "none", "null", "-",
+}
+# build-info 原始组件键 -> 规范组件键（其余同名；framework_pt_adapter 即 torch-npu）
+_BUILD_INFO_CANONICAL = {
+    "vllm_ascend": "vllm_ascend",
+    "vllm-ascend": "vllm_ascend",
+    "framework_pt_adapter": "torch_npu",
+    "pytorch-ascend": "torch_npu",
+    "torch-npu": "torch_npu",
+    "torch_npu": "torch_npu",
+    "triton_ascend": "triton_ascend",
+    "triton-ascend": "triton_ascend",
+    "npu_driver": "npu_driver",
+    "npu-driver": "npu_driver",
+}
+# 旧固定列 <- build-info 规范组件（有 build-info 时 legacy 列只从这些组件填）
+_BUILD_INFO_LEGACY = {
+    "vllm-ascend": "vllm_ascend",
+    "vllm": "vllm",
+    "cann": "cann",
+    "pytorch": "torch",
+    "pytorch-ascend": "torch_npu",
+    "npu-driver": "npu_driver",
+}
+# 平台标签：机器型号 + OS（与 CI suffix 对应：''->a2, openeuler->a2-openeuler, a3, a3-openeuler ...）
+_PLATFORM_ARCHES = ("a2", "a3", "a5", "310p")
+_PLATFORM_NIGHTLY_TOKENS = ("nightly", "ntightly", "daily")
+_EVIDENCE_ORDER = ["build-info", "image history", "env", "release", "requirements"]
+# 旧镜像源码构建 mooncake：history 的 ARG/内联 MOONCAKE_TAG + clone URL
+_MOONCAKE_TAG_RE = re.compile(
+    r"(?:^|[\s;\"'])MOONCAKE_TAG\s*=\s*[\"']?([^\s\"'\\;]+)", re.IGNORECASE)
+_MOONCAKE_PIP_RE = re.compile(
+    r"mooncake-transfer-engine-npu\s*={2,3}\s*[\"']?([^\s\"';&|\\]+)", re.IGNORECASE)
+_MOONCAKE_URL_RE = re.compile(r"https?://[^\s\"'\\]+", re.IGNORECASE)
 
 
 # ---------------- tag 处理 ----------------
@@ -175,7 +233,8 @@ def get_quay_token(insecure: bool = False, qbase: str = "https://quay.io",
 
 
 def fetch_image_config(tag_info: dict, token: str, timeout: int = 60, max_retries: int = 4,
-                       insecure: bool = False, qbase: str = "https://quay.io") -> dict:
+                       insecure: bool = False, qbase: str = "https://quay.io",
+                       with_layer_sizes: bool = False) -> dict:
     """拉取镜像 config（manifest list -> amd64 子清单 -> config blob）。
 
     返回 {"env": [...], "history": [{"created_by": str, "empty_layer": bool}, ...],
@@ -235,7 +294,12 @@ def fetch_image_config(tag_info: dict, token: str, timeout: int = 60, max_retrie
                 for h in cfg.get("history", []) or []
             ]
             layers = [str(l.get("digest") or "") for l in md.get("layers", []) or []]
-            return {"env": [str(e) for e in env], "history": history, "layers": layers}
+            out = {"env": [str(e) for e in env], "history": history, "layers": layers}
+            if with_layer_sizes:
+                # 层大小供 build-info 小层扫描；默认返回形态保持旧接口不变
+                out["layer_sizes"] = [int(l.get("size") or 0)
+                                      for l in md.get("layers", []) or []]
+            return out
         except Exception as e:
             if attempt == max_retries:
                 print(f"[matrix] 拉取 {tag_info['name']} 镜像 config 失败: {e}")
@@ -244,6 +308,326 @@ def fetch_image_config(tag_info: dict, token: str, timeout: int = 60, max_retrie
             print(f"[matrix] {tag_info['name']} 拉取失败({e})，{wait}s 后重试", flush=True)
             time.sleep(wait)
     return {"env": [], "history": [], "layers": []}
+
+
+# ---------------- 镜像 build-info（版本矩阵主证据） ----------------
+
+def platform_from_dockerfile(dockerfile: str) -> str:
+    """Dockerfile basename -> 平台标签（a2/a3/a5/310p + 可选 -openeuler）。
+
+    CI 8 个 Dockerfile：Dockerfile（A2）、Dockerfile.openEuler（A2 openEuler）、
+    Dockerfile.a3/.a5/.310p 及各自 .openEuler 变体；nightly 同构（.nightly.a5）。
+    无法识别返回 ''。
+    """
+    name = str(dockerfile or "").strip()
+    if not name:
+        return ""
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    if not base.lower().startswith("dockerfile"):
+        return ""
+    tokens = [t.lower() for t in re.split(r"[._\-]+", base) if t][1:]
+    arch = ""
+    os_ = ""
+    for t in tokens:
+        if t in _PLATFORM_ARCHES:
+            arch = t
+        elif t in ("openeuler", "openeuler22", "openeuler24"):
+            os_ = "openeuler"
+    if not arch:
+        # 无机器型号 token：Dockerfile / Dockerfile.openEuler / nightly -> A2；
+        # 其他未知 Dockerfile 不猜。
+        if all(t in _PLATFORM_NIGHTLY_TOKENS or t == "openeuler" for t in tokens):
+            arch = "a2"
+        else:
+            return ""
+    return arch + ("-openeuler" if os_ else "")
+
+
+def platform_from_tag(tag: str) -> str:
+    """tag -> 平台标签（无法从 tag 判断时按 CI 约定默认 A2）。"""
+    tokens = [t.lower() for t in re.split(r"[-_]", str(tag or "")) if t]
+    arch = ""
+    os_ = ""
+    for t in tokens:
+        if t in _PLATFORM_ARCHES:
+            arch = t
+        elif t == "openeuler":
+            os_ = "openeuler"
+    return (arch or "a2") + ("-openeuler" if os_ else "")
+
+
+def _normalize_build_info_version(raw: str) -> str:
+    """版本规范化：去 `+local`（PEP 440 本地段），其余原样保留（CANN .P253 / -beta.2、.postN、v 前缀）。"""
+    return re.sub(r"\+.*$", "", str(raw or "").strip()).strip()
+
+
+def _is_missing_build_info_value(raw) -> bool:
+    if raw is None:
+        return True
+    s = str(raw).strip().lower()
+    return s in _BUILD_INFO_MISSING or s.startswith("not found")
+
+
+def extract_build_info(bi) -> dict:
+    """解析 build-info 快照（schema v2）为矩阵组件结构。
+
+    返回 {"components": {canonical: {"version", "raw_version", "commit_sha"}},
+          "missing": [canonical, ...], "platform": "a3", "dockerfile": "Dockerfile.a3"}。
+    - canonical 映射：vllm_ascend -> vllm_ascend；framework_pt_adapter -> torch_npu；
+      其余同名（兼容 vllm-ascend / pytorch-ascend / torch-npu 等旧别名）。
+    - `not found` / `unknown` / 空值不写入 components，只记入 missing（诚实缺失）。
+    - 版本去 `+local` 后进 version，原值保留在 raw_version。
+    """
+    out = {"components": {}, "missing": [], "platform": "", "dockerfile": ""}
+    if not isinstance(bi, dict):
+        return out
+    if "components" not in bi and _is_build_info_snapshot(bi.get("build_info")):
+        # 兼容 {"build_info": {...}} 包装形态
+        bi = bi["build_info"]
+    build = bi.get("build") if isinstance(bi.get("build"), dict) else {}
+    dockerfile = str(bi.get("dockerfile") or build.get("dockerfile") or "")
+    out["dockerfile"] = dockerfile
+    out["platform"] = (platform_from_dockerfile(dockerfile)
+                       or str(bi.get("platform") or build.get("platform") or ""))
+    if isinstance(bi.get("missing"), list):
+        # 幂等：输入已是 extract_build_info 结果时保留显式 missing
+        out["missing"] = [str(x) for x in bi["missing"] if x]
+
+    raw_components = bi.get("components")
+    items: list[tuple[str, object]] = []
+    if isinstance(raw_components, dict):
+        items = [(str(k), v) for k, v in raw_components.items()]
+    elif isinstance(raw_components, list):
+        for item in raw_components:
+            if not isinstance(item, dict):
+                continue
+            key = item.get("key") or item.get("name") or item.get("component")
+            if not key:
+                continue
+            fields = item.get("fields") if isinstance(item.get("fields"), dict) else item
+            items.append((str(key), fields))
+
+    for raw_key, raw_val in items:
+        canonical = _BUILD_INFO_CANONICAL.get(str(raw_key), str(raw_key))
+        if not canonical:
+            continue
+        commit = ""
+        if isinstance(raw_val, dict):
+            raw_ver = raw_val.get("raw_version")
+            if raw_ver is None or (isinstance(raw_ver, str) and not raw_ver.strip()):
+                raw_ver = raw_val.get("version")
+            if raw_ver is None:
+                raw_ver = ""
+            commit = (raw_val.get("commit_sha") or raw_val.get("commit")
+                      or raw_val.get("sha") or "")
+        elif isinstance(raw_val, str):
+            raw_ver = raw_val
+        else:
+            raw_ver = ""
+        if _is_missing_build_info_value(raw_ver):
+            if canonical not in out["missing"]:
+                out["missing"].append(canonical)
+            out["components"].pop(canonical, None)
+            continue
+        raw_text = str(raw_ver).strip()
+        commit_text = str(commit or "").strip()
+        if _is_missing_build_info_value(commit_text):
+            commit_text = ""
+        out["components"][canonical] = {
+            "version": _normalize_build_info_version(raw_text),
+            "raw_version": raw_text,
+            "commit_sha": commit_text,
+        }
+        if canonical in out["missing"]:
+            out["missing"].remove(canonical)
+    return out
+
+
+def _locate_build_info_layers(history: list, layers: list,
+                              layer_sizes: list | None = None) -> list[int]:
+    """定位 build-info 所在层的候选索引（按优先级）。
+
+    1. history 非空条目中 `created_by` 含 `collect.py` 的层（history 非空条目与
+       layers 按序一一对应，empty_layer=True 不占层）；
+    2. 从末尾向前扫描 size < 5MB 的小层（build-info 在末尾 ~0.1MB 层；size 未知
+       时也作为候选，兼容旧调用/测试）。
+    """
+    n = len(layers or [])
+    if n == 0:
+        return []
+    candidates: list[int] = []
+    j = -1
+    for h in history or []:
+        if not isinstance(h, dict):
+            continue
+        if h.get("empty_layer"):
+            continue
+        j += 1
+        cb = str(h.get("created_by") or "")
+        if "collect.py" in cb.lower() and 0 <= j < n and j not in candidates:
+            candidates.append(j)
+    sizes = list(layer_sizes or [])
+    for idx in range(n - 1, -1, -1):
+        size = sizes[idx] if idx < len(sizes) else None
+        try:
+            size = int(size) if size is not None else None
+        except (TypeError, ValueError):
+            size = None
+        if size is not None and size > 0 and size >= _BUILD_INFO_SMALL_LAYER:
+            continue
+        if idx not in candidates:
+            candidates.append(idx)
+    return candidates
+
+
+def _extract_build_info_from_tar(data: bytes):
+    """从层 tar（gzip 或未压缩）中读取 /usr/share/vllm-ascend/build-info.json。"""
+    import gzip
+    import io
+    import tarfile
+
+    if not data:
+        return None
+    for open_ in (lambda: gzip.GzipFile(fileobj=io.BytesIO(data)),
+                  lambda: io.BytesIO(data)):
+        try:
+            tf = tarfile.open(fileobj=open_(), mode="r|")
+        except (OSError, EOFError, tarfile.ReadError):
+            continue
+        try:
+            for m in tf:
+                if not m.isfile():
+                    continue
+                name = m.name.lstrip("./").lower()
+                if not name.endswith(_BUILD_INFO_PATH):
+                    continue
+                f = tf.extractfile(m)
+                if f is None:
+                    continue
+                try:
+                    obj = json.loads(f.read().decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    return obj
+        except (OSError, EOFError, tarfile.ReadError):
+            continue
+        finally:
+            try:
+                tf.close()
+            except Exception:
+                pass
+    return None
+
+
+def _download_build_info_layer(session, v2: str, layer_digest: str, token: str,
+                               timeout: int = 60, insecure: bool = False,
+                               qbase: str = "https://quay.io"):
+    """下载单个层 blob 并解析 build-info；401 换令牌重试一次。"""
+    url = f"{v2}/blobs/{layer_digest}"
+    headers = {"Authorization": "Bearer " + token}
+    last: Exception | None = None
+    for attempt in range(2):
+        try:
+            r = session.get(url, headers=headers, timeout=timeout)
+            if getattr(r, "status_code", 200) == 401 and attempt == 0:
+                token = get_quay_token(insecure=insecure, qbase=qbase)
+                headers = {"Authorization": "Bearer " + token}
+                continue
+            r.raise_for_status()
+            data = getattr(r, "content", None)
+            if not isinstance(data, (bytes, bytearray)):
+                data = b"".join(r.iter_content(1 << 20))
+            return _extract_build_info_from_tar(bytes(data))
+        except Exception as e:   # noqa: BLE001 —— 网络/解析失败交给调用方静默降级
+            last = e
+            if attempt == 0:
+                time.sleep(1)
+    if last is not None:
+        raise last
+    return None
+
+
+def fetch_build_info(tag_info: dict, token: str, timeout: int = 60, max_retries: int = 4,
+                     insecure: bool = False, qbase: str = "https://quay.io",
+                     refresh: bool = False, refresh_cache: bool = False,
+                     cfg: dict | None = None, cache_only: bool = False):
+    """获取镜像 build-info 快照；无/失败返回 None（不抛、不写缓存）。
+
+    - 缓存：data/cache/build_info.json，键=manifest_digest（内容寻址；tag 重推自动
+      miss）；`refresh`/`refresh_cache` 强制重抓；失败不缓存、不覆盖旧值。
+    - 层定位：优先 history `collect.py` 层，回退从末尾扫描 size<5MB 的层；
+      只下载该层 blob（~0.1MB），不拉整镜像。
+    - cfg：调用方已拿到的 `fetch_image_config` 结果（含 history/layers/layer_sizes）；
+      传入可复用 config 探测，避免重复拉 manifest/config。cfg 无 layers 时直接
+      返回 None（不触网；兼容只 mock config 的旧测试/旧缓存）。
+    - cache_only=True：只查缓存，不触网（build_rows 在 config 缓存命中时用）。
+    """
+    from vllm_kb.net import get_session
+
+    digest = str((tag_info or {}).get("manifest_digest") or "")
+    refresh = bool(refresh or refresh_cache)
+    if not refresh and digest:
+        cache = _cache_load(_BUILD_INFO_CACHE)
+        hit = _cached_build_info_value(cache.get(digest) if isinstance(cache, dict) else None)
+        if hit is not None:
+            return hit
+    if cache_only:
+        return None
+    if cfg is not None and _is_build_info_snapshot(cfg.get("build_info")):
+        # 兼容：config 结果已内嵌 build-info（合并式抓取/测试替身）
+        bi = cfg["build_info"]
+        if digest:
+            cache = _cache_load(_BUILD_INFO_CACHE)
+            if not isinstance(cache, dict):
+                cache = {}
+            cache[digest] = bi
+            _cache_save(_BUILD_INFO_CACHE, cache)
+        return bi
+    if cfg is None:
+        cfg = fetch_image_config(tag_info, token, timeout=timeout, max_retries=max_retries,
+                                 insecure=insecure, qbase=qbase, with_layer_sizes=True)
+    layers: list[str] = []
+    derived_sizes: list[int] = []
+    for x in (cfg.get("layers") or []):
+        if isinstance(x, dict):
+            layers.append(str(x.get("digest") or ""))
+            derived_sizes.append(int(x.get("size") or 0))
+        else:
+            layers.append(str(x))
+            derived_sizes.append(0)
+    if not layers:
+        return None
+    history = list(cfg.get("history") or [])
+    layer_sizes = list(cfg.get("layer_sizes") or [])
+    if not layer_sizes and any(derived_sizes):
+        layer_sizes = derived_sizes
+    indices = _locate_build_info_layers(history, layers, layer_sizes)
+    if not indices:
+        return None
+    try:
+        session = get_session(insecure)
+    except Exception:   # noqa: BLE001 —— 建会话失败静默降级
+        return None
+    v2 = _quay_v2(qbase)
+    for idx in indices:
+        layer_digest = layers[idx]
+        if not layer_digest:
+            continue
+        try:
+            bi = _download_build_info_layer(session, v2, layer_digest, token,
+                                            timeout=timeout, insecure=insecure, qbase=qbase)
+        except Exception:   # noqa: BLE001 —— 单层失败尝试下一候选；全部失败静默 None
+            bi = None
+        if _is_build_info_snapshot(bi):
+            if digest:
+                cache = _cache_load(_BUILD_INFO_CACHE)
+                if not isinstance(cache, dict):
+                    cache = {}
+                cache[digest] = bi
+                _cache_save(_BUILD_INFO_CACHE, cache)
+            return bi
+    return None
 
 
 def _repo_slug(url: str) -> str:
@@ -338,6 +722,67 @@ def extract_from_image(env: list[str], history: list) -> dict[str, str]:
             out["vllm_tag_src"] = "镜像buildkit(VLLM_TAG)"
     out["vllm_base"] = _fork_base_version(env, history, bk["ref"]) if bk["is_fork"] else ""
     return out
+
+
+def extract_mooncake_from_history(history: list) -> dict:
+    """从旧镜像 build history 提取 Mooncake 证据（无 build-info 时才用）。
+
+    - 源码构建（v0.11–v0.22）：`ARG MOONCAKE_TAG=v0.3.9` + `git clone ... kvcache-ai/Mooncake`
+      -> version/raw_version=MOONCAKE_TAG，install_method=source，source_url=clone URL；
+    - pip 安装（v0.23+）：`MOONCAKE_TAG=0.3.11.post1` + `pip install
+      mooncake-transfer-engine-npu==...` -> install_method=pip；
+    - 无 `MOONCAKE_TAG` 且无字面 pip 版本（如 v0.9.0-dsv3.2 本地 wheel、v0.9.1/v0.10
+      无 mooncake）-> 返回 {}，不伪造。
+    """
+    tag = ""
+    pip_ver = ""
+    source_url = ""
+    pip_seen = False
+    source_seen = False
+    for h in history or []:
+        cb = h.get("created_by", "") if isinstance(h, dict) else str(h or "")
+        if not cb:
+            continue
+        low = cb.lower()
+        if not tag:
+            for m in _MOONCAKE_TAG_RE.finditer(cb):
+                val = m.group(1).strip().strip("\"'")
+                if val and not val.startswith("$") and not _is_missing_build_info_value(val):
+                    tag = val
+                    break
+        if not pip_ver:
+            m = _MOONCAKE_PIP_RE.search(cb)
+            if m:
+                val = m.group(1).strip().strip("\"'")
+                if val and not val.startswith("$") and not _is_missing_build_info_value(val):
+                    pip_ver = val
+        if not source_url and "mooncake" in low:
+            for u in _MOONCAKE_URL_RE.findall(cb):
+                ul = u.lower()
+                if "mooncake" in ul and ("git clone" in low or "kvcache-ai/mooncake" in ul):
+                    u = u.rstrip("),;&#")
+                    if u.lower().endswith(".git"):
+                        u = u[:-4]
+                    source_url = u
+                    break
+        if "mooncake-transfer-engine" in low and "pip install" in low:
+            pip_seen = True
+        if "git clone" in low and "mooncake" in low:
+            source_seen = True
+    version = tag or pip_ver
+    if not version:
+        return {}
+    install_method = ""
+    if source_url or source_seen:
+        install_method = "source"
+    elif pip_seen or pip_ver:
+        install_method = "pip"
+    return {
+        "version": _normalize_build_info_version(version),
+        "raw_version": version,
+        "install_method": install_method,
+        "source_url": source_url,
+    }
 
 
 # ---------------- fork 锁定 SHA（clone 层扫描） ----------------
@@ -692,6 +1137,7 @@ _RELEASES_CACHE = "github_releases.json"
 _REQ_CACHE = "github_requirements.json"
 _TAG_COMMIT_CACHE = "github_tag_commits.json"
 _IMAGE_CONFIG_CACHE = "image_config.json"   # 镜像 config 探测（键=manifest_digest）
+_BUILD_INFO_CACHE = "build_info.json"       # 镜像 build-info 快照（键=manifest_digest）
 
 
 def default_cache_dir() -> Path:
@@ -1080,6 +1526,149 @@ def base_version_key(tag: str) -> str:
     return m.group(1) if m else ""
 
 
+def _is_build_info_snapshot(bi) -> bool:
+    """是否为可用的 build-info 快照（避免把空 dict/错误 mock 当作有效证据）。"""
+    return isinstance(bi, dict) and bool(bi) and any(
+        k in bi for k in ("components", "schema_version", "build"))
+
+
+def _cached_build_info_value(hit):
+    """缓存条目 -> 原始 build-info 快照（兼容 {"build_info": {...}} 包装形态）。"""
+    if _is_build_info_snapshot(hit):
+        return hit
+    if isinstance(hit, dict):
+        inner = hit.get("build_info")
+        if _is_build_info_snapshot(inner):
+            return inner
+    return None
+
+
+def _cached_build_info(tag_info: dict):
+    """只查 build-info 缓存（不触网）；未命中返回 None。"""
+    digest = str((tag_info or {}).get("manifest_digest") or "")
+    if not digest:
+        return None
+    cache = _cache_load(_BUILD_INFO_CACHE)
+    hit = cache.get(digest) if isinstance(cache, dict) else None
+    return _cached_build_info_value(hit)
+
+
+def _build_info_legacy(components: dict) -> dict[str, str]:
+    """build-info 规范组件 -> 旧固定列（只从 build-info 填；缺失保持空，不回退）。"""
+    out: dict[str, str] = {}
+    for col, comp in _BUILD_INFO_LEGACY.items():
+        entry = components.get(comp) if isinstance(components, dict) else None
+        if isinstance(entry, dict):
+            out[col] = str(entry.get("version") or "")
+        elif isinstance(entry, str):
+            out[col] = entry
+        else:
+            out[col] = ""
+    return out
+
+
+def _build_info_platforms(tags: list[dict], build_infos: dict[str, dict]) -> dict:
+    """组内每个 tag 的 build-info 摘要。
+
+    返回 {platform: {"tag", "dockerfile", "image_created", "components"[, "missing"]}}；
+    无 build-info 的 tag 也保留条目（components={}、missing=["build-info"]），
+    每个 tag 独立，不互相回填。平台键冲突时退化为 "{platform}:{tag}" / tag。
+    """
+    out: dict[str, dict] = {}
+    for t in sorted(tags, key=lambda x: str(x.get("name") or "")):
+        tname = str(t.get("name") or "")
+        info = build_infos.get(tname)
+        platform = (info or {}).get("platform") or platform_from_tag(tname)
+        comps = (info or {}).get("components")
+        if not isinstance(comps, dict):
+            comps = {}
+        entry = {
+            "tag": tname,
+            "dockerfile": (info or {}).get("dockerfile", ""),
+            "image_created": _image_created(t),
+            "components": comps,
+        }
+        missing = list((info or {}).get("missing") or []) if info else ["build-info"]
+        if missing:
+            entry["missing"] = missing
+        key = platform or tname
+        if key in out:
+            key = f"{platform}:{tname}" if platform else tname
+        if key in out:
+            key = tname
+        out[key] = entry
+    return out
+
+
+def _evidence_from_sources(*sources: str) -> list[str]:
+    """把 provenance 文案映射到 evidence 类别（build-info/image history/env/release/requirements）。"""
+    found: set[str] = set()
+    for src in sources:
+        s = str(src or "")
+        if not s:
+            continue
+        if "build-info" in s:
+            found.add("build-info")
+        if any(k in s for k in ("buildkit", "history", "fork基线")):
+            found.add("image history")
+        if "env" in s or "同系列" in s:
+            found.add("env")
+        if "release" in s or "启发式" in s:
+            found.add("release")
+        if "requirements" in s:
+            found.add("requirements")
+    return [e for e in _EVIDENCE_ORDER if e in found]
+
+
+def _row_has_build_info(row: dict) -> bool:
+    """行是否来自 build-info（用于缺口报告区分旧镜像与 build-info 明确缺失）。"""
+    if "build-info" in (row.get("evidence") or []):
+        return True
+    if "build-info" in str(row.get("source") or ""):
+        return True
+    comps = row.get("components")
+    # 旧镜像回退只会写 components={"mooncake": ...}；其余 components 视为 build-info 行
+    return isinstance(comps, dict) and bool(comps) and set(comps) != {"mooncake"}
+
+
+def _build_info_row(base: str, rep: dict, bi_info: dict, image_created: str,
+                    platforms: dict | None) -> dict:
+    """有 build-info 的行：legacy 列只从 build-info 填，缺失保持空（不回退）。"""
+    components = bi_info.get("components")
+    if not isinstance(components, dict):
+        components = {}
+    legacy = _build_info_legacy(components)
+    platform = bi_info.get("platform") or platform_from_tag(str(rep.get("name") or ""))
+    row = {
+        "vllm-ascend": base,
+        "vllm": legacy["vllm"],
+        "cann": legacy["cann"],
+        "pytorch": legacy["pytorch"],
+        "pytorch-ascend": legacy["pytorch-ascend"],
+        "npu-driver": legacy["npu-driver"],
+        "notes": "",
+        "source": "自动(build-info)",
+        "platform": platform,
+        "tag": str(rep.get("name") or ""),
+        "components": components,
+        "evidence": ["build-info"],
+    }
+    if image_created:
+        row["image_created"] = image_created
+    if platforms is not None:
+        row["platforms"] = platforms
+    # vllm 代码 commit 来自 build-info（权威）；不再走 env/history 的 tag→commit 回退
+    vllm_entry = components.get("vllm")
+    vllm_commit = str((vllm_entry or {}).get("commit_sha") or "") \
+        if isinstance(vllm_entry, dict) else ""
+    if vllm_commit:
+        row["vllm_commit"] = vllm_commit
+    digest = str(rep.get("manifest_digest") or "")
+    if digest:
+        row["image_digest"] = digest
+    return row
+
+
 def build_rows(groups: dict, releases: dict[str, str], token: str,
                insecure: bool = False, qbase: str = "https://quay.io",
                gbase: str = "https://api.github.com",
@@ -1092,6 +1681,7 @@ def build_rows(groups: dict, releases: dict[str, str], token: str,
     # 与 fork SHA 层缓存同款思路：无缓存时一次整跑 ~85 分钟几乎全耗在逐镜像
     # config 探测上（每组 1 次 manifest + config blob，串行带重试）。
     infos: dict[str, dict] = {}  # base(group key) -> extract_from_env 结果
+    fresh_cfgs: dict[str, dict] = {}  # base -> 本次真实拉到的 config（供 build-info 复用）
     total = len(groups)
     cfg_cache = {} if refresh_cache else _cache_load(_IMAGE_CONFIG_CACHE)
     for i, base in enumerate(sorted(groups), 1):
@@ -1108,15 +1698,60 @@ def build_rows(groups: dict, releases: dict[str, str], token: str,
                   f"python={got['python'] or '(空)'}{fork_mark}", flush=True)
             continue
         print(f"[matrix] 镜像 config {i}/{total}：{base}（代表 tag {rep['name']}）...", flush=True)
-        cfg = fetch_image_config(rep, token, insecure=insecure, qbase=qbase)
-        infos[base] = extract_from_image(cfg["env"], cfg["history"])
-        got = infos[base]
-        if cfg["history"] and _DIGEST_VALID_RE.match(dg):
+        cfg = fetch_image_config(rep, token, insecure=insecure, qbase=qbase,
+                                 with_layer_sizes=True)
+        got = extract_from_image(cfg["env"], cfg["history"])
+        # 旧镜像 mooncake 回退需要 history；与 config 缓存一起落盘（旧缓存无这些键则跳过）
+        got["_history"] = list(cfg.get("history") or [])
+        got["_layers"] = list(cfg.get("layers") or [])
+        got["_layer_sizes"] = list(cfg.get("layer_sizes") or [])
+        infos[base] = got
+        fresh_cfgs[base] = cfg
+        if cfg.get("history") and _DIGEST_VALID_RE.match(dg):
             cfg_cache[dg] = dict(got)
             _cache_save(_IMAGE_CONFIG_CACHE, cfg_cache)
         fork_mark = f" fork={got['vllm_repo']}@{got['vllm_ref']}" if got.get("is_fork") else ""
         print(f"[matrix]    cann={got['cann'] or '(空)'} vllm_tag={got['vllm_tag'] or '(空)'} "
               f"python={got['python'] or '(空)'}{fork_mark}", flush=True)
+
+    # 第二遍：每个 tag 尝试 build-info（组内多平台 tag 各自独立，不互相覆盖/回填）
+    build_infos: dict[str, dict] = {}  # tag -> extract_build_info 结果
+    for base in sorted(groups):
+        rep = pick_representative(groups[base])
+        fresh = fresh_cfgs.get(base)
+        cached_info = infos.get(base) or {}
+        for t in sorted(groups[base], key=lambda x: str(x.get("name") or "")):
+            tname = str(t.get("name") or "")
+            bi = None
+            try:
+                if tname == rep["name"] and fresh is not None and \
+                        _is_build_info_snapshot(fresh.get("build_info")):
+                    # 兼容调用方/后续版本把 build-info 直接并入 config 结果
+                    bi = fresh["build_info"]
+                elif tname == rep["name"] and _is_build_info_snapshot(cached_info.get("build_info")):
+                    bi = cached_info["build_info"]
+                elif tname == rep["name"] and fresh is not None:
+                    bi = fetch_build_info(t, token, cfg=fresh, refresh=refresh_cache,
+                                          insecure=insecure, qbase=qbase)
+                elif tname == rep["name"]:
+                    # config 缓存命中：先查 build-info 缓存；若缓存里带 layers 则只补层下载
+                    bi = _cached_build_info(t)
+                    if bi is None and cached_info.get("_layers"):
+                        bi = fetch_build_info(t, token, cfg={
+                            "history": cached_info.get("_history") or [],
+                            "layers": cached_info.get("_layers") or [],
+                            "layer_sizes": cached_info.get("_layer_sizes") or [],
+                        }, refresh=refresh_cache, insecure=insecure, qbase=qbase)
+                else:
+                    bi = fetch_build_info(t, token, refresh=refresh_cache,
+                                          insecure=insecure, qbase=qbase)
+            except Exception:   # noqa: BLE001 —— build-info 失败不阻塞矩阵（回退/缺失）
+                bi = None
+            if _is_build_info_snapshot(bi):
+                try:
+                    build_infos[tname] = extract_build_info(bi)
+                except Exception:   # noqa: BLE001 —— 异常快照按无 build-info 处理
+                    pass
     # 基础版本号 -> 该系列任一非空 cann（首个遇到即用，确定性依赖排序）
     cann_by_base: dict[str, str] = {}
     for base in sorted(groups):
@@ -1125,8 +1760,11 @@ def build_rows(groups: dict, releases: dict[str, str], token: str,
             cann_by_base.setdefault(base_version_key(base), c)
 
     # 版本型 tag：从 requirements.txt 提取 torch / PTA（本地快照优先，GitHub 兜底）
+    # 有 build-info 的组不再需要 requirements 回退（build-info 是唯一证据）。
     req_by_tag: dict[str, dict] = {}
-    versioned = [b for b in sorted(groups) if base_version_key(b)]
+    versioned = [b for b in sorted(groups)
+                 if base_version_key(b)
+                 and not build_infos.get(pick_representative(groups[b])["name"])]
     for i, base in enumerate(versioned, 1):
         print(f"[matrix] torch/PTA 提取 {i}/{len(versioned)}：{base} ...", flush=True)
         r = fetch_pta_from_requirements(base, insecure=insecure, gbase=gbase,
@@ -1151,20 +1789,38 @@ def build_rows(groups: dict, releases: dict[str, str], token: str,
         rep = pick_representative(groups[base])
         img_created[base] = _image_created(rep)
         info = infos[base]
+        if build_infos.get(rep["name"]):
+            # build-info 行：commit 来自 build-info，不走 env/history 的 tag→commit 回退
+            continue
         if info.get("is_fork"):
             # fork：基线版本对应的官方 tag（vllm_base 是版本号，不是分支名）
             if info.get("vllm_base"):
                 vllm_ref_by_base[base] = (OFFICIAL_VLLM_REPO, f"v{info['vllm_base']}")
         elif info.get("vllm_tag"):
             vllm_ref_by_base[base] = (OFFICIAL_VLLM_REPO, f"v{info['vllm_tag']}")
-    commits = resolve_tag_commits(list(vllm_ref_by_base.values()), insecure=insecure,
-                                  gbase=gbase, refresh=refresh_cache)
+    commits = (resolve_tag_commits(list(vllm_ref_by_base.values()), insecure=insecure,
+                                   gbase=gbase, refresh=refresh_cache)
+               if vllm_ref_by_base else {})
 
     rows = []
     for i, base in enumerate(sorted(groups), 1):
         print(f"[matrix] 生成行 {i}/{total}：{base}", flush=True)
         info = infos[base]
         rep = pick_representative(groups[base])
+        tags = groups[base]
+        rep_bi = build_infos.get(rep["name"])
+        platforms = _build_info_platforms(tags, build_infos) \
+            if (len(tags) > 1
+                or any(str(t.get("name") or "") in build_infos for t in tags)) else None
+        if rep_bi is not None:
+            # 有 build-info：只填 build-info 中出现的组件；组内多平台差异进 platforms
+            row = _build_info_row(base, rep, rep_bi, img_created.get(base, ""), platforms)
+            rows.append(row)
+            comps = rep_bi.get("components") or {}
+            print(f"[matrix] ({i}/{total}) {base:<28} "
+                  f"build-info platform={row['platform'] or '-':<14} "
+                  f"components={len(comps)} [{'ok' if comps else 'gap'}]", flush=True)
+            continue
         cann = info["cann"]
         cann_src = "镜像env"
         if not cann:
@@ -1243,7 +1899,12 @@ def build_rows(groups: dict, releases: dict[str, str], token: str,
             "npu-driver": "",
             "notes": "; ".join(notes),
             "source": "自动(" + "+".join(provenance) + ")" if provenance else "待人工",
+            "platform": platform_from_tag(rep["name"]),
+            "tag": rep["name"],
         }
+        if platforms is not None:
+            # 组内其他平台 tag 有 build-info 时，聚合行也带上逐 tag 摘要（旧回退仅聚合行）
+            row["platforms"] = platforms
         if img_created.get(base):
             # 镜像最后推送时间（quay tag last_modified）：与 image_digest 同源、行内自洽
             row["image_created"] = img_created[base]
@@ -1262,6 +1923,24 @@ def build_rows(groups: dict, releases: dict[str, str], token: str,
             row["vllm_ref"] = info["vllm_ref"]
             row["vllm_base"] = info["vllm_base"]
             row["image_digest"] = rep["manifest_digest"]
+        # 旧镜像回退：mooncake 只从 history 证据提取（无 build-info 时不伪造）
+        history = info.get("_history") or []
+        mc = extract_mooncake_from_history(history) if history else {}
+        evidence = set(_evidence_from_sources(cann_src if cann else "", vllm_src, pta_src))
+        if mc:
+            row["components"] = {
+                "mooncake": {
+                    "version": mc["version"],
+                    "raw_version": mc["raw_version"],
+                    "commit_sha": "",
+                }
+            }
+            if mc.get("install_method"):
+                row["install_method"] = mc["install_method"]
+            if mc.get("source_url"):
+                row["source_url"] = mc["source_url"]
+            evidence.add("image history")
+        row["evidence"] = [e for e in _EVIDENCE_ORDER if e in evidence]
         rows.append(row)
         flag = "ok" if (cann or vllm_ver or pta) else "gap"
         print(
@@ -1277,6 +1956,8 @@ _FIELD_ORDER = [
     "vllm-ascend", "vllm", "cann", "pytorch", "pytorch-ascend", "npu-driver",
     "vllm_repo", "vllm_ref", "vllm_base", "vllm_sha",
     "vllm_commit", "vllm_commit_date", "image_digest", "image_created",
+    "platform", "tag", "platforms", "components",
+    "install_method", "source_url", "evidence",
     "notes", "source",
 ]
 
@@ -1296,7 +1977,20 @@ def merge_with_manual(auto_rows: list[dict], manual_rows: list[dict]) -> list[di
         union = set(a) | set(m)
         ordered = [f for f in _FIELD_ORDER if f in union]
         ordered += sorted(union - set(_FIELD_ORDER))
-        return {k: (m.get(k) or a.get(k) or "") for k in ordered}
+        out: dict = {}
+        for k in ordered:
+            mv, av = m.get(k), a.get(k)
+            if mv not in (None, "", [], {}):
+                out[k] = mv
+            elif av not in (None, "", [], {}):
+                out[k] = av
+            elif mv is not None:
+                out[k] = mv
+            elif av is not None:
+                out[k] = av
+            else:
+                out[k] = ""
+        return out
 
     for a in auto_rows:
         key = a["vllm-ascend"]
@@ -1313,26 +2007,53 @@ def merge_with_manual(auto_rows: list[dict], manual_rows: list[dict]) -> list[di
     return merged
 
 
+def _row_field_value(row: dict, field: str) -> str:
+    """行字段值：旧固定列优先；为空时回看 components 对应组件（build-info 行兼容）。"""
+    v = row.get(field) or ""
+    if v:
+        return str(v)
+    comps = row.get("components")
+    if isinstance(comps, dict):
+        entry = comps.get(_BUILD_INFO_LEGACY.get(field, ""))
+        if isinstance(entry, dict) and entry.get("version"):
+            return str(entry["version"])
+        if isinstance(entry, str) and entry:
+            return entry
+    return ""
+
+
 def report_gaps(rows: list[dict]) -> int:
-    """缺口报告：每行缺失的必需配套组件（npu-driver/HDK 可选，不计缺口）；返回缺口行数。"""
-    filled = {f: sum(1 for r in rows if r.get(f)) for f in COMPANION_FIELDS}
-    print("[matrix] 自动匹配统计: " + ", ".join(f"{k}={v}" for k, v in filled.items()))
-    gaps: list[tuple[str, list[str]]] = []
+    """缺口报告：每行缺失的必需配套组件（npu-driver/HDK 可选，不计缺口）；返回缺口行数。
+
+    区分两类缺口：build-info 明确 not found/缺失（不回填）与旧镜像无 build-info
+    回退未取到；统计行同时给出两类行数。
+    """
+    filled = {f: sum(1 for r in rows if _row_field_value(r, f)) for f in COMPANION_FIELDS}
+    n_bi = sum(1 for r in rows if _row_has_build_info(r))
+    n_old = len(rows) - n_bi
+    print("[matrix] 自动匹配统计: " + ", ".join(f"{k}={v}" for k, v in filled.items())
+          + f"; build-info 行 {n_bi}, 旧镜像行 {n_old}")
+    gaps: list[tuple[str, list[str], bool]] = []
     for r in rows:
-        missing = [f for f in REQUIRED_FIELDS if not r.get(f)]
+        missing = [f for f in REQUIRED_FIELDS if not _row_field_value(r, f)]
         if missing:
-            gaps.append((r["vllm-ascend"], missing))
+            gaps.append((r["vllm-ascend"], missing, _row_has_build_info(r)))
     if gaps:
         print(f"[matrix] [!] 缺口 {len(gaps)}/{len(rows)} 行，需人工修复（对照 quay build history 或内部版本记录）：")
-        for key, missing in gaps:
-            print(f"    {key:<28} 缺: {', '.join(missing)}")
+        for key, missing, is_bi in gaps:
+            reason = ("build-info 明确 not found/缺失（不回填）" if is_bi
+                      else "旧镜像无 build-info，回退未取到")
+            print(f"    {key:<28} 缺: {', '.join(missing)}（{reason}）")
     else:
         print("[matrix] 必需配套完整（npu-driver/HDK 与镜像解耦，缺失属预期）")
     return len(gaps)
 
 
-# 合法版本号：x.y[.z][rcN/.postN]（vllm/cann/pytorch/pytorch-ascend/vllm_base 数字版本，含 rc/post 后缀）
-_VERSION_VALID_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?(?:rc\d+|\.post\d+)*$", re.IGNORECASE)
+# 合法版本号：数字版本 + 后缀（rcN/.postN/CANN 的 .P253 与 -beta.2/Flash 的 .devN 等）。
+# build-info 的 CANN `9.3.0.P253`、`9.3.0-beta.2` 是合法值，不能被写回校验误清空；
+# 仍拒绝 latest / cann-8.5.1-恶意 这类非版本串。
+_VERSION_VALID_RE = re.compile(
+    r"^\d+\.\d+(?:\.\d+)?(?:[.\-+][0-9A-Za-z]+)*(?:rc\d+)?$", re.IGNORECASE)
 # fork 行附加字段格式（非版本号，单独规则）
 _SHA_VALID_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)                 # vllm_sha/vllm_commit：git commit
 _DIGEST_VALID_RE = re.compile(r"^sha256:[0-9a-f]{64}$", re.IGNORECASE)       # image_digest：镜像 manifest
@@ -1423,7 +2144,9 @@ def main() -> None:
     ap.add_argument("--strict", action="store_true", help="存在缺口时以退出码 1 结束（CI 用）")
     ap.add_argument("--no-write", action="store_true", help="只报告不写回")
     ap.add_argument("--refresh-cache", action="store_true",
-                    help="强制刷新跨运行缓存（GitHub release 说明 / requirements 兜底结果 / fork 层 SHA）")
+                    help="强制刷新跨运行缓存（GitHub release 说明 / requirements 兜底结果 / fork 层 SHA / 镜像 build-info）")
+    ap.add_argument("--build-info-only", action="store_true",
+                    help="只抓取/打印各 tag 的 build-info 摘要（写入 build_info.json 缓存，不写矩阵）")
     ap.add_argument("--suggest-from-issues", nargs="?", const="data/raw/canonical.jsonl", metavar="CANONICAL",
                     help="从 canonical 的 issue 数据统计配套参考（真实部署众数，不写回矩阵）")
     add_insecure_args(ap)
@@ -1458,6 +2181,26 @@ def main() -> None:
 
     # 2) 镜像 env + 3) release 说明（跨运行缓存：release TTL 7 天 / requirements 永久）
     token = get_quay_token(insecure=insecure, qbase=qbase)
+    if args.build_info_only:
+        print("[matrix] --build-info-only：只抓取 build-info 摘要（不写矩阵）", flush=True)
+        n_found = n_total = 0
+        for base in sorted(groups):
+            for t in sorted(groups[base], key=lambda x: str(x.get("name") or "")):
+                n_total += 1
+                bi = fetch_build_info(t, token, insecure=insecure, qbase=qbase,
+                                      refresh=args.refresh_cache)
+                if not bi:
+                    print(f"[matrix]   {t.get('name')}: 无 build-info", flush=True)
+                    continue
+                info = extract_build_info(bi)
+                n_found += 1
+                comps = ", ".join(f"{k}={v.get('version')}"
+                                  for k, v in info["components"].items())
+                print(f"[matrix]   {t.get('name')}: platform={info['platform'] or '-'} "
+                      f"dockerfile={info['dockerfile'] or '-'} "
+                      f"missing={','.join(info['missing']) or '-'} | {comps}", flush=True)
+        print(f"[matrix] build-info 覆盖 {n_found}/{n_total} 个 tag", flush=True)
+        return
     releases = fetch_releases(insecure=insecure, gbase=gbase, refresh=args.refresh_cache)
     print(f"[matrix] 获取 GitHub release 说明 {len(releases)} 条", flush=True)
 
@@ -1482,8 +2225,9 @@ def main() -> None:
     if not args.no_write:
         matrix_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "_comment": "vllm-ascend 组件配套矩阵（自动生成 + 人工修复）。cann 来自镜像 env，vllm 来自 release 说明/启发式；"
-                        "pytorch/pytorch-ascend/npu-driver 需人工核对 quay build history 后填入。",
+            "_comment": "vllm-ascend 组件配套矩阵（自动生成 + 人工修复）。新镜像以 build-info 为主证据"
+                        "（components/platform/platforms/evidence）；旧镜像回退 env/buildkit/release/requirements；"
+                        "npu-driver 需人工核对后填入。",
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "rows": merged,
         }

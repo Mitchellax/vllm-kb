@@ -175,6 +175,11 @@ def fmt_ocr(data: dict) -> str:
 
 def fmt_search(data: dict) -> str:
     lines = []
+    scope = data.get("scope") or {}
+    repos = scope.get("repos") or []
+    if repos:
+        lines.append("范围: repo=" + ",".join(repos)
+                     + ("（默认仓；用 --repo 指定，逗号分隔）" if scope.get("default") else ""))
     lane = data.get("lane") or ""
     if lane:
         label = {"case": "案例 lane（issue/PR/讨论）",
@@ -197,13 +202,19 @@ def fmt_search(data: dict) -> str:
         sec_txt = f"  章节: {section}" if section else ""
         lines.append(
             f"[{i}] final={r['final']:.3f} sim={r['similarity']:.3f} conf={c['score']:.3f} "
-            f"[{tag}] 组件={r['component'] or '-'} 版本参考={r['version_ref'] or '-'}"
+            f"[{tag}] repo={r.get('repo') or '-'} 组件={r['component'] or '-'} "
+            f"版本参考={r['version_ref'] or '-'}"
         )
         lines.append(f"    w_time={c['w_time']:.3f} w_ver={c['w_ver']:.3f} w_rel={c['w_rel']:.3f}")
         lines.append(f"    {r['title']}{sec_txt}")
         ver = r.get("verification") or ""
         ver_txt = f"  验证={ver}" if ver else ""
-        lines.append(f"    {r['url']}  status={r['status']}{ver_txt}")
+        date_txt = ""
+        if r.get("created_at"):
+            date_txt += f"  创建={str(r['created_at'])[:10]}"
+        if r.get("resolved_at"):
+            date_txt += f"  解决={str(r['resolved_at'])[:10]}"
+        lines.append(f"    {r['url']}  status={r['status']}{ver_txt}{date_txt}")
         lines.append(f"    ...{r['snippet'][:180]}...")
     # 互串分组：另一道的少量高相似命中，独立展示不占主列表席位
     rel_ref = data.get("related_references") or []
@@ -263,14 +274,17 @@ def fmt_signature(data: dict) -> str:
 
 
 def fmt_title(data: dict) -> str:
-    lines = [f"标题含 '{data.get('keyword')}' 的文档（component={data.get('component') or '全部'}）:"]
+    scope = data.get("scope") or {}
+    repos = scope.get("repos") or []
+    repo_txt = f" repo={','.join(repos)}" if repos else ""
+    lines = [f"标题含 '{data.get('keyword')}' 的文档（component={data.get('component') or '全部'}{repo_txt}）:"]
     results = data.get("results", [])
     if not results:
         lines.append("(无命中)")
     for r in results:
         tag = "已解决" if r["resolved"] else "未解决"
         lines.append(f"  [{tag}] {r['title']}")
-        lines.append(f"    {r['url']}  comp={r['component']}")
+        lines.append(f"    {r['url']}  repo={r.get('repo') or '-'}  comp={r['component']}")
     return "\n".join(lines)
 
 
@@ -346,7 +360,31 @@ def fmt_code_versions(data: dict) -> str:
     versions = data.get("versions", [])
     if not versions:
         return f"[{repo}] (未预存版本) {data.get('note', '')}"
-    head = f"[{repo}] 可用版本:\n" + "\n".join(f"  {v}" for v in versions)
+    details = data.get("version_details")
+    if isinstance(details, list) and details:
+        rows = []
+        for d in details:
+            bits = [str(d.get("version"))]
+            if d.get("date"):
+                bits.append(f"date={d['date']}")
+            if d.get("commit"):
+                bits.append(f"commit={str(d['commit'])[:12]}")
+            rows.append("  " + "  ".join(bits))
+        head = f"[{repo}] 可用版本（tag 发布日/commit 日期）:\n" + "\n".join(rows)
+    else:
+        head = f"[{repo}] 可用版本:\n" + "\n".join(f"  {v}" for v in versions)
+    branches = data.get("branches")
+    if isinstance(branches, list) and branches:
+        head += "\n分支（main 常驻，每次更新刷新 HEAD）:"
+        for b in branches:
+            head += (f"\n  {b.get('name')}  commit={str(b.get('commit') or '')[:12]}"
+                     f"  date={b.get('commit_date') or '-'}"
+                     + ("  (默认分支)" if b.get("is_default") else ""))
+    main_info = data.get("main")
+    if isinstance(main_info, dict) and main_info and not branches:
+        head += (f"\nmain: branch={main_info.get('ref') or main_info.get('branch') or '-'}"
+                 f"  commit={str(main_info.get('commit') or '')[:12]}"
+                 f"  date={main_info.get('commit_date') or main_info.get('date') or '-'}")
     meta = data.get("meta")
     if isinstance(meta, dict) and meta:
         bits = [f"{k}={v}" for k, v in meta.items() if v and k not in ("variants",)]
@@ -359,12 +397,16 @@ def fmt_code_hits(data: dict) -> str:
     if data.get("mode") == "multi_repo":
         lines = [f"检索模式: multi_repo  symbol: {data.get('symbol')}  version: {data.get('version') or '(全部)'}"]
         for part in data.get("results") or []:
-            lines.append(f"―― repo: {part.get('repo')} ――")
+            d = f"  commit={str(part.get('commit') or '')[:12]}  date={part.get('date') or '-'}"
+            lines.append(f"―― repo: {part.get('repo')}{d if (part.get('commit') or part.get('date')) else ''} ――")
             sub = fmt_code_hits({**part, "symbol": data.get("symbol"),
                                  "version": data.get("version")})
             lines.extend("  " + ln for ln in sub.splitlines()[1:] if ln.strip())
         return "\n".join(lines)
-    lines = [f"检索模式: {data.get('mode')}  symbol: {data.get('symbol')}  version: {data.get('version') or '(全部)'}"]
+    head = f"检索模式: {data.get('mode')}  symbol: {data.get('symbol')}  version: {data.get('version') or '(全部)'}"
+    if data.get("commit") or data.get("date"):
+        head += f"  commit={str(data.get('commit') or '')[:12]}  date={data.get('date') or '-'}"
+    lines = [head]
     hits = data.get("hits", [])
     if not hits:
         lines.append("(无命中)")
@@ -390,11 +432,24 @@ def fmt_code_hits(data: dict) -> str:
 
 
 def fmt_code_file(data: dict) -> str:
-    return f"===== {data['version']}:{data['path']} =====\n" + (data.get("content") or "")
+    meta = ""
+    if data.get("commit") or data.get("date"):
+        meta = (f"  commit={str(data.get('commit') or '')[:12]}"
+                f"  date={data.get('date') or '-'}")
+    return f"===== {data['version']}:{data['path']}{meta} =====\n" + (data.get("content") or "")
 
 
 def fmt_diff(data: dict) -> str:
-    lines = [f"===== {data['path']}  {data['v1']} ({data.get('lines1')} 行) → {data['v2']} ({data.get('lines2')} 行) ====="]
+    def _meta(dt, cm):
+        bits = []
+        if cm:
+            bits.append(f"commit={str(cm)[:12]}")
+        if dt:
+            bits.append(f"date={dt}")
+        return ("  " + "  ".join(bits)) if bits else ""
+    lines = [f"===== {data['path']}  {data['v1']}{_meta(data.get('date1'), data.get('commit1'))}"
+             f" ({data.get('lines1')} 行) → {data['v2']}{_meta(data.get('date2'), data.get('commit2'))}"
+             f" ({data.get('lines2')} 行) ====="]
     diff = data.get("diff") or ""
     if diff:
         lines.append(diff)
@@ -413,11 +468,14 @@ def _resolve_graph_doc(arg: str, kind: str) -> str:
     """
     if arg.startswith("github:"):
         return arg
+    if arg.startswith("gitcode:"):
+        return arg
     if "#" in arg:
         repo, num = arg.rsplit("#", 1)
         repo = {"vllm": "vllm-project/vllm", "vllm-ascend": "vllm-project/vllm-ascend",
                 "ascend": "vllm-project/vllm-ascend"}.get(repo, repo)
-        return f"github:{repo.replace('/', '-')}:{kind}:{num}"
+        host = "gitcode" if repo.startswith(("cann/", "Ascend/")) else "github"
+        return f"{host}:{repo.replace('/', '-')}:{kind}:{num}"
     return arg
 
 
@@ -733,6 +791,10 @@ def main() -> None:
     p.add_argument("--lane", default=None, choices=["case", "reference"],
                    help="检索分道（默认 case=案例；reference=内网手册/命令参考——"
                         "也可直接用 reference 子命令，过滤更全）")
+    p.add_argument("--repo", default=None,
+                   help="目标仓库（逗号分隔，如 vllm-ascend 或 vllm-ascend,vllm,mooncake；"
+                        "省略=服务端默认仓 retrieval.default_repos，通常为 vllm-ascend；"
+                        "all 需服务端显式允许）")
 
     p = sub.add_parser("reference", help="参考文档检索：内网手册/命令参考/错误码表"
                                         "（机型/标签/来源类型过滤，独立于案例 lane）")
@@ -751,16 +813,19 @@ def main() -> None:
     p.add_argument("text", help="原始报错文本/日志片段")
     p.add_argument("--component", default=None)
     p.add_argument("--top", type=int, default=15)
+    p.add_argument("--repo", default=None, help="目标仓库（逗号分隔；省略=默认仓）")
 
     p = sub.add_parser("title", help="标题子串精确检索（已知现象找 issue 最快路径）")
     p.add_argument("keyword")
     p.add_argument("--component", default=None)
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--match", default="contains", choices=["contains", "prefix"])
+    p.add_argument("--repo", default=None, help="目标仓库（逗号分隔；省略=默认仓）")
 
     p = sub.add_parser("version", help="版本形态判断（正式 release / rc / pre）")
     p.add_argument("version")
-    p.add_argument("--repo", default="vllm-ascend", help="仓库（vllm-ascend 默认 | vllm）")
+    p.add_argument("--repo", default="vllm-ascend",
+                   help="仓库（vllm-ascend 默认 | vllm | mooncake | memcache | Ascend/pytorch …）")
 
     p = sub.add_parser("code", help="版本化代码仓检索")
     p.add_argument("keyword", nargs="?", default=None,
@@ -804,6 +869,7 @@ def main() -> None:
 
     sub.add_parser("health", help="健康检查")
     sub.add_parser("components", help="组件分布")
+    sub.add_parser("repos", help="仓库分面：配置来源、文档数、默认检索仓")
     sub.add_parser("stats", help="知识库统计")
 
     p = sub.add_parser("companion", help="配套反向展开")
@@ -910,6 +976,8 @@ def main() -> None:
             payload["version"] = args.comp_version
         if args.lane:
             payload["lane"] = args.lane
+        if args.repo:
+            payload["repo"] = args.repo
         if args.tag:
             payload["filters"] = {"tags": list(dict.fromkeys(args.tag))}
         data = _post(base, "/search", payload)
@@ -932,12 +1000,16 @@ def main() -> None:
         payload = {"text": args.text, "top_k": args.top}
         if args.component:
             payload["component"] = args.component
+        if args.repo:
+            payload["repo"] = args.repo
         data = _post(base, "/signature-search", payload)
         print(fmt_signature(data))
     elif args.cmd == "title":
         params = {"keyword": args.keyword, "limit": args.limit, "match": args.match}
         if args.component:
             params["component"] = args.component
+        if args.repo:
+            params["repo"] = args.repo
         data = _get(base, "/title", params)
         print(fmt_title(data))
     elif args.cmd == "version":
@@ -982,6 +1054,8 @@ def main() -> None:
         print(json.dumps(_get(base, "/health"), ensure_ascii=False, indent=2))
     elif args.cmd == "components":
         print(json.dumps(_get(base, "/components"), ensure_ascii=False, indent=2))
+    elif args.cmd == "repos":
+        print(json.dumps(_get(base, "/repos"), ensure_ascii=False, indent=2))
     elif args.cmd == "stats":
         print(json.dumps(_get(base, "/stats"), ensure_ascii=False, indent=2))
     elif args.cmd == "companion":

@@ -1630,5 +1630,725 @@ class TestPtaExtraction(unittest.TestCase):
         self.assertEqual(rows["glm5"]["pytorch-ascend"], "")  # 无命中留空
 
 
+def _make_layer_tar(members, gz=True):
+    """内存构造层 tar（可选 gzip）——不触网。"""
+    import gzip
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz" if gz else "w") as tf:
+        for name, data in members:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _build_info_tar(bi, path="usr/share/vllm-ascend/build-info.json", gz=True):
+    return _make_layer_tar([(path, json.dumps(bi).encode("utf-8"))], gz=gz)
+
+
+class _LayerResp:
+    def __init__(self, status=200, payload=None, content=b""):
+        self.status_code = status
+        self._payload = payload if payload is not None else {}
+        self.content = content
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class _BuildInfoSession:
+    """假 registry session：manifest list -> amd64 manifest -> config -> layer blobs。"""
+
+    def __init__(self, history, layers, layer_blobs, config_digest="sha256:cfg"):
+        self.history = history
+        self.layers = layers
+        self.layer_blobs = layer_blobs
+        self.config_digest = config_digest
+        self.urls = []
+
+    def get(self, url, headers=None, timeout=None, **kw):
+        self.urls.append(url)
+        if "/manifest/" in url and not url.endswith("/manifest/sha256:sub"):
+            return _LayerResp(payload={"manifest_data": json.dumps({
+                "manifests": [{"digest": "sha256:sub",
+                               "platform": {"architecture": "amd64"}}]})})
+        if url.endswith("/manifest/sha256:sub"):
+            return _LayerResp(payload={"manifest_data": json.dumps({
+                "config": {"digest": self.config_digest},
+                "layers": self.layers})})
+        if url.endswith(f"/blobs/{self.config_digest}"):
+            return _LayerResp(payload={"config": {"Env": []}, "history": self.history})
+        for digest, blob in self.layer_blobs.items():
+            if url.endswith(f"/blobs/{digest}"):
+                if isinstance(blob, Exception):
+                    raise blob
+                return _LayerResp(content=blob)
+        raise AssertionError(f"意外 URL: {url}")
+
+
+class TestExtractBuildInfo(unittest.TestCase):
+    """build-info（schema v2）解析：canonical 映射、+local 规范化、not found 诚实缺失。"""
+
+    BI = {
+        "schema_version": 2,
+        "build": {"dockerfile": "Dockerfile.a5"},
+        "architecture": "x86_64",
+        "components": {
+            "cann": {"version": "9.3.0.P253"},
+            "vllm": {"version": "0.35.0+empty", "commit_sha": "4cc0dd4c" + "0" * 32},
+            "vllm_ascend": {"version": "0.35.0rc1", "commit_sha": "4ec48886" + "0" * 32},
+            "torch": {"version": "2.13.0+cpu"},
+            "framework_pt_adapter": {"version": "2.13.0.post1+dev20261216"},
+            "triton_ascend": {"version": "3.6.0+dev20261215"},
+            "mooncake": {"version": "0.3.14.post1"},
+            "memfabric": {"version": "1.3.1"},
+            "deep_gemm_ascend": {"version": "not found"},
+            "flash_attn_npu": {"version": "unknown"},
+            "deep_ep_ascend": {"version": ""},
+        },
+    }
+
+    def test_canonical_and_normalization(self):
+        out = bm.extract_build_info(self.BI)
+        comps = out["components"]
+        self.assertEqual(out["platform"], "a5")
+        self.assertEqual(out["dockerfile"], "Dockerfile.a5")
+        # +local 去掉，raw_version 保留
+        self.assertEqual(comps["vllm"]["version"], "0.35.0")
+        self.assertEqual(comps["vllm"]["raw_version"], "0.35.0+empty")
+        self.assertEqual(comps["vllm"]["commit_sha"], "4cc0dd4c" + "0" * 32)
+        self.assertEqual(comps["torch"]["version"], "2.13.0")
+        self.assertEqual(comps["torch"]["raw_version"], "2.13.0+cpu")
+        # framework_pt_adapter -> torch_npu；post 核心保留
+        self.assertEqual(comps["torch_npu"]["version"], "2.13.0.post1")
+        self.assertEqual(comps["torch_npu"]["raw_version"], "2.13.0.post1+dev20261216")
+        self.assertEqual(comps["triton_ascend"]["version"], "3.6.0")
+        self.assertEqual(comps["triton_ascend"]["raw_version"], "3.6.0+dev20261215")
+        self.assertEqual(comps["vllm_ascend"]["version"], "0.35.0rc1")
+        self.assertEqual(comps["cann"]["version"], "9.3.0.P253")   # CANN 后缀保留
+        self.assertEqual(comps["mooncake"]["version"], "0.3.14.post1")
+        self.assertEqual(comps["memfabric"]["version"], "1.3.1")
+        self.assertNotIn("framework_pt_adapter", comps)
+
+    def test_not_found_and_empty_are_missing_not_written(self):
+        out = bm.extract_build_info(self.BI)
+        for key in ("deep_gemm_ascend", "flash_attn_npu", "deep_ep_ascend"):
+            self.assertNotIn(key, out["components"])
+            self.assertIn(key, out["missing"])
+        self.assertNotIn("vllm", out["missing"])
+
+    def test_idempotent_on_extracted_result(self):
+        once = bm.extract_build_info(self.BI)
+        twice = bm.extract_build_info(once)
+        self.assertEqual(twice, once)
+
+    def test_empty_or_invalid(self):
+        for bad in (None, {}, [], "x"):
+            out = bm.extract_build_info(bad)
+            self.assertEqual(out, {"components": {}, "missing": [],
+                                   "platform": "", "dockerfile": ""})
+
+    def test_platform_from_dockerfile(self):
+        cases = {
+            "Dockerfile": "a2",
+            "Dockerfile.openEuler": "a2-openeuler",
+            "Dockerfile.a3": "a3",
+            "Dockerfile.a3.openEuler": "a3-openeuler",
+            "Dockerfile.a5": "a5",
+            "Dockerfile.a5.openEuler": "a5-openeuler",
+            "Dockerfile.310p": "310p",
+            "Dockerfile.310p.openEuler": "310p-openeuler",
+            "Dockerfile.nightly.a5": "a5",
+            "custom/Dockerfile.a3": "a3",
+        }
+        for df, platform in cases.items():
+            self.assertEqual(bm.platform_from_dockerfile(df), platform, df)
+        self.assertEqual(bm.platform_from_dockerfile(""), "")
+        self.assertEqual(bm.platform_from_dockerfile("Dockerfile.unknown"), "")
+
+    def test_platform_from_tag(self):
+        cases = {
+            "v0.35.0rc1": "a2",
+            "v0.35.0rc1-a3": "a3",
+            "v0.35.0rc1-a3-openeuler": "a3-openeuler",
+            "v0.35.0rc1-a5-openeuler": "a5-openeuler",
+            "v0.35.0rc1-310p": "310p",
+            "v0.11.0rc0-a3-openeuler-deepseek-v3.2-exp": "a3-openeuler",
+        }
+        for tag, platform in cases.items():
+            self.assertEqual(bm.platform_from_tag(tag), platform, tag)
+
+
+class TestLocateBuildInfoLayers(unittest.TestCase):
+    """层定位：history collect.py 优先；回退从末尾扫描 size<5MB 的小层。"""
+
+    LAYERS = ["sha256:big", "sha256:collect", "sha256:small"]
+    SIZES = [10 * 1024 * 1024, 200, 1000]
+
+    def test_collect_py_index_skips_empty_layers(self):
+        history = [
+            {"created_by": "RUN x", "empty_layer": False},
+            {"created_by": "ENV PATH=/usr/bin", "empty_layer": True},
+            {"created_by": "RUN /bin/bash -c python collect.py Dockerfile.a3",
+             "empty_layer": False},
+        ]
+        cand = bm._locate_build_info_layers(history, self.LAYERS, self.SIZES)
+        self.assertEqual(cand[0], 1)   # 第二个非空层 = layers[1]
+        self.assertEqual(set(cand), {1, 2})  # 小层扫描补充 layers[2]
+        self.assertNotIn(0, cand)      # 10MB 大层不扫描
+
+    def test_fallback_scan_from_end_only_small(self):
+        history = [{"created_by": "RUN x", "empty_layer": False}]
+        cand = bm._locate_build_info_layers(history, self.LAYERS, self.SIZES)
+        self.assertEqual(cand, [2, 1])   # 从末尾向前；大层 0 跳过
+
+    def test_unknown_sizes_are_candidates(self):
+        history = []
+        cand = bm._locate_build_info_layers(history, ["sha256:a", "sha256:b"], [])
+        self.assertEqual(cand, [1, 0])
+
+    def test_no_layers(self):
+        self.assertEqual(bm._locate_build_info_layers([], [], []), [])
+
+
+class TestFetchBuildInfo(unittest.TestCase):
+    """build-info 抓取：collect.py 定位 / 小层扫描 / 缓存 / refresh / 失败不缓存。"""
+
+    DIGEST = "sha256:" + "a" * 64
+    BI = {"schema_version": 2, "build": {"dockerfile": "Dockerfile.a5"},
+          "components": {"cann": {"version": "9.3.0.P253"}}}
+    BI2 = {"schema_version": 2, "build": {"dockerfile": "Dockerfile.a5"},
+           "components": {"cann": {"version": "9.3.0.P254"}}}
+    LAYERS = [
+        {"digest": "sha256:big", "size": 10 * 1024 * 1024},
+        {"digest": "sha256:small", "size": 1000},
+        {"digest": "sha256:last", "size": 5000},
+    ]
+    COLLECT_HISTORY = [
+        {"created_by": "RUN x", "empty_layer": False},
+        {"created_by": "ENV PATH=/usr/bin", "empty_layer": True},
+        {"created_by": "RUN |1 /bin/bash -c python3 tools/image_versions/collect.py Dockerfile.a5",
+         "empty_layer": False},
+    ]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache_dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _call(self, history, blobs, digest=None, refresh=False, cfg=None, max_retries=0):
+        sess = _BuildInfoSession(history, self.LAYERS, blobs)
+        with mock.patch("vllm_kb.net.get_session", return_value=sess), \
+                mock.patch("build_companion_matrix.default_cache_dir",
+                           return_value=self.cache_dir), \
+                mock.patch("time.sleep"):
+            bi = bm.fetch_build_info(
+                {"name": "v0.35.0rc1-a5", "manifest_digest": digest or self.DIGEST},
+                "T", refresh=refresh, max_retries=max_retries, cfg=cfg)
+        return bi, sess
+
+    def test_collect_layer_fetch_and_cache(self):
+        blobs = {"sha256:small": _build_info_tar(self.BI)}
+        bi, sess = self._call(self.COLLECT_HISTORY, blobs)
+        self.assertEqual(bi, self.BI)
+        self.assertTrue(any(u.endswith("/blobs/sha256:small") for u in sess.urls))
+        self.assertFalse(any(u.endswith("/blobs/sha256:big") for u in sess.urls))
+        cache = json.loads((self.cache_dir / "build_info.json").read_text(encoding="utf-8"))
+        self.assertEqual(cache[self.DIGEST], self.BI)
+        # 二次命中缓存：零网络
+        sess2 = _BuildInfoSession(self.COLLECT_HISTORY, self.LAYERS, blobs)
+        with mock.patch("vllm_kb.net.get_session", return_value=sess2), \
+                mock.patch("build_companion_matrix.default_cache_dir",
+                           return_value=self.cache_dir):
+            bi2 = bm.fetch_build_info(
+                {"name": "v0.35.0rc1-a5", "manifest_digest": self.DIGEST}, "T")
+        self.assertEqual(bi2, self.BI)
+        self.assertEqual(sess2.urls, [])
+
+    def test_refresh_forces_refetch_and_updates_cache(self):
+        self._call(self.COLLECT_HISTORY, {"sha256:small": _build_info_tar(self.BI)})
+        bi, sess = self._call(self.COLLECT_HISTORY,
+                              {"sha256:small": _build_info_tar(self.BI2)}, refresh=True)
+        self.assertEqual(bi["components"]["cann"]["version"], "9.3.0.P254")
+        self.assertTrue(any(u.endswith("/blobs/sha256:small") for u in sess.urls))
+        cache = json.loads((self.cache_dir / "build_info.json").read_text(encoding="utf-8"))
+        self.assertEqual(cache[self.DIGEST]["components"]["cann"]["version"], "9.3.0.P254")
+
+    def test_small_layer_scan_when_no_collect_py(self):
+        history = [{"created_by": "RUN x", "empty_layer": False}]
+        blobs = {"sha256:last": b"not a tar", "sha256:small": _build_info_tar(self.BI)}
+        bi, sess = self._call(history, blobs, digest="sha256:" + "b" * 64)
+        self.assertEqual(bi, self.BI)
+        self.assertTrue(any(u.endswith("/blobs/sha256:last") for u in sess.urls))
+        self.assertTrue(any(u.endswith("/blobs/sha256:small") for u in sess.urls))
+        self.assertFalse(any(u.endswith("/blobs/sha256:big") for u in sess.urls))
+
+    def test_cfg_reuse_skips_manifest_and_config(self):
+        cfg = {"env": [], "history": self.COLLECT_HISTORY,
+               "layers": ["sha256:big", "sha256:small", "sha256:last"],
+               "layer_sizes": [10 * 1024 * 1024, 1000, 5000]}
+        bi, sess = self._call(self.COLLECT_HISTORY,
+                              {"sha256:small": _build_info_tar(self.BI)}, cfg=cfg)
+        self.assertEqual(bi, self.BI)
+        self.assertFalse(any("/manifest/" in u or "/blobs/sha256:cfg" in u
+                             for u in sess.urls))
+        self.assertTrue(any(u.endswith("/blobs/sha256:small") for u in sess.urls))
+
+    def test_cfg_embedded_build_info_compat(self):
+        cfg = {"env": [], "history": [], "layers": [], "build_info": self.BI}
+        bi, sess = self._call([], {}, cfg=cfg)
+        self.assertEqual(bi, self.BI)
+        self.assertEqual(sess.urls, [])
+
+    def test_layer_without_build_info_returns_none_not_cached(self):
+        history = [{"created_by": "RUN x", "empty_layer": False}]
+        blobs = {"sha256:last": b"not a tar",
+                 "sha256:small": _make_layer_tar([("usr/share/other.txt", b"x")])}
+        bi, _ = self._call(history, blobs, digest="sha256:" + "e" * 64)
+        self.assertIsNone(bi)
+        self.assertFalse((self.cache_dir / "build_info.json").exists())
+
+    def test_failure_not_cached_and_does_not_overwrite_old(self):
+        class FailSession:
+            def get(self, *a, **k):
+                raise RuntimeError("network down")
+
+        with mock.patch("vllm_kb.net.get_session", return_value=FailSession()), \
+                mock.patch("build_companion_matrix.default_cache_dir",
+                           return_value=self.cache_dir), \
+                mock.patch("time.sleep"):
+            bi = bm.fetch_build_info(
+                {"name": "x", "manifest_digest": "sha256:" + "c" * 64}, "T",
+                max_retries=0)
+        self.assertIsNone(bi)
+        self.assertFalse((self.cache_dir / "build_info.json").exists())
+
+        old = {"schema_version": 2, "components": {"cann": {"version": "9.3.0.P250"}}}
+        (self.cache_dir / "build_info.json").write_text(
+            json.dumps({self.DIGEST: old}), encoding="utf-8")
+        with mock.patch("vllm_kb.net.get_session", return_value=FailSession()), \
+                mock.patch("build_companion_matrix.default_cache_dir",
+                           return_value=self.cache_dir), \
+                mock.patch("time.sleep"):
+            bi2 = bm.fetch_build_info(
+                {"name": "x", "manifest_digest": self.DIGEST}, "T",
+                refresh=True, max_retries=0)
+        self.assertIsNone(bi2)
+        cache = json.loads((self.cache_dir / "build_info.json").read_text(encoding="utf-8"))
+        self.assertEqual(cache[self.DIGEST], old)   # 失败不覆盖旧值
+
+    def test_layer_401_refreshes_token(self):
+        bi = self.BI
+        blob = _build_info_tar(bi)
+        history = self.COLLECT_HISTORY
+        layers = self.LAYERS
+
+        class S(_BuildInfoSession):
+            def __init__(self):
+                super().__init__(history, layers, {})
+                self.auth = []
+                self.layer_calls = 0
+
+            def get(self, url, headers=None, timeout=None, **kw):
+                self.auth.append((headers or {}).get("Authorization"))
+                if url.endswith("/blobs/sha256:small"):
+                    self.layer_calls += 1
+                    if self.layer_calls == 1:
+                        return _LayerResp(401)
+                    return _LayerResp(content=blob)
+                return super().get(url, headers=headers, timeout=timeout, **kw)
+
+        sess = S()
+        with mock.patch("vllm_kb.net.get_session", return_value=sess), \
+                mock.patch("build_companion_matrix.default_cache_dir",
+                           return_value=self.cache_dir), \
+                mock.patch("build_companion_matrix.get_quay_token",
+                           return_value="newtok"), \
+                mock.patch("time.sleep"):
+            out = bm.fetch_build_info(
+                {"name": "x", "manifest_digest": "sha256:" + "d" * 64}, "oldtok",
+                max_retries=0)
+        self.assertEqual(out, bi)
+        self.assertEqual(sess.layer_calls, 2)
+        self.assertIn("Bearer newtok", sess.auth)
+
+    def test_plain_tar_and_missing_file(self):
+        self.assertEqual(bm._extract_build_info_from_tar(
+            _build_info_tar(self.BI, gz=False)), self.BI)
+        self.assertIsNone(bm._extract_build_info_from_tar(
+            _make_layer_tar([("usr/share/other.txt", b"x")])))
+        self.assertIsNone(bm._extract_build_info_from_tar(b""))
+
+
+class TestBuildRowsBuildInfo(unittest.TestCase):
+    """build_rows 接入 build-info：唯一证据、多平台 platforms、旧镜像回退与 mooncake。"""
+
+    DIGEST = "sha256:" + "1" * 64
+    BI_A5 = {
+        "schema_version": 2, "build": {"dockerfile": "Dockerfile.a5"},
+        "components": {
+            "cann": {"version": "9.3.0.P253"},
+            "vllm": {"version": "0.35.0+empty", "commit_sha": "a" * 40},
+            "vllm_ascend": {"version": "0.35.0rc1"},
+            "torch": {"version": "2.13.0+cpu"},
+            "framework_pt_adapter": {"version": "2.13.0.post1+dev20261216"},
+            "triton_ascend": {"version": "3.6.0+dev20261215"},
+            "mooncake": {"version": "0.3.14.post1"},
+            "memfabric": {"version": "1.3.1"},
+            "deep_gemm_ascend": {"version": "1.2.3"},
+        },
+    }
+    BI_A3 = {
+        "schema_version": 2, "build": {"dockerfile": "Dockerfile.a3"},
+        "components": {
+            "cann": {"version": "9.3.0.P253"},
+            "vllm": {"version": "0.35.0+empty", "commit_sha": "a" * 40},
+            "vllm_ascend": {"version": "0.35.0rc1"},
+            "torch": {"version": "2.13.0+cpu"},
+            "framework_pt_adapter": {"version": "2.13.0.post1+dev20261216"},
+            "mooncake": {"version": "0.3.14.post1"},
+            "memfabric": {"version": "1.3.1"},
+            "flash_attn_npu": {"version": "not found"},
+        },
+    }
+    BI_A2 = {
+        "schema_version": 2, "build": {"dockerfile": "Dockerfile"},
+        "components": {
+            "cann": {"version": "9.3.0.P253"},
+            "vllm": {"version": "0.35.0+empty", "commit_sha": "a" * 40},
+            "vllm_ascend": {"version": "0.35.0rc1"},
+            "torch": {"version": "2.13.0+cpu"},
+            "framework_pt_adapter": {"version": "2.13.0.post1+dev20261216"},
+            "mooncake": {"version": "0.3.14.post1"},
+            "memfabric": {"version": "1.3.1"},
+        },
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache_dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _tag(self, name, digest="sha256:" + "1" * 64):
+        return {"name": name, "manifest_digest": digest,
+                "last_modified": "Mon, 27 Jul 2026 15:39:42 -0000"}
+
+    def _build(self, groups, cfg, bis, releases=None, req=None):
+        if callable(cfg):
+            cfg_side = cfg
+        else:
+            cfg_side = lambda t, tk, **k: cfg
+        if callable(bis):
+            bi_side = bis
+        else:
+            bi_side = lambda t, tk, **k: bis.get(t["name"])
+        req = req or {"torch": "", "torch_npu": "", "src": ""}
+        with mock.patch("build_companion_matrix.default_cache_dir",
+                        return_value=self.cache_dir), \
+                mock.patch("build_companion_matrix.fetch_image_config",
+                           side_effect=cfg_side), \
+                mock.patch("build_companion_matrix.fetch_build_info",
+                           side_effect=bi_side), \
+                mock.patch("build_companion_matrix.fetch_pta_from_requirements",
+                           return_value=req), \
+                mock.patch("build_companion_matrix.resolve_tag_commits",
+                           return_value={}):
+            return bm.build_rows(groups, releases or {}, "T")
+
+    def test_build_info_row_uses_only_build_info(self):
+        groups = {"v0.35.0rc1": [self._tag("v0.35.0rc1-a5")]}
+        cfg = {"env": ["ASCEND_TOOLKIT_HOME=/usr/local/Ascend/cann-8.0.0",
+                       "VLLM_TAG=v0.1.0"],
+               "history": [{"created_by": "ARG VLLM_TAG=v0.1.0", "empty_layer": True}],
+               "layers": [], "layer_sizes": []}
+        rows = self._build(groups, cfg, {"v0.35.0rc1-a5": self.BI_A5})
+        r = rows[0]
+        self.assertEqual(r["vllm-ascend"], "v0.35.0rc1")
+        self.assertEqual(r["cann"], "9.3.0.P253")       # 不取 env 的 8.0.0
+        self.assertEqual(r["vllm"], "0.35.0")            # 不取 env 的 0.1.0
+        self.assertEqual(r["pytorch"], "2.13.0")
+        self.assertEqual(r["pytorch-ascend"], "2.13.0.post1")
+        self.assertEqual(r["source"], "自动(build-info)")
+        self.assertEqual(r["evidence"], ["build-info"])
+        self.assertEqual(r["platform"], "a5")
+        self.assertEqual(r["tag"], "v0.35.0rc1-a5")
+        self.assertEqual(r["components"]["torch_npu"]["version"], "2.13.0.post1")
+        self.assertEqual(r["components"]["torch_npu"]["raw_version"],
+                         "2.13.0.post1+dev20261216")
+        self.assertEqual(r["components"]["mooncake"]["version"], "0.3.14.post1")
+        self.assertEqual(r["components"]["deep_gemm_ascend"]["version"], "1.2.3")
+        self.assertEqual(r["vllm_commit"], "a" * 40)
+        self.assertEqual(r["image_digest"], self.DIGEST)
+        self.assertIn("platforms", r)
+        self.assertEqual(r["platforms"]["a5"]["tag"], "v0.35.0rc1-a5")
+        self.assertEqual(r["platforms"]["a5"]["dockerfile"], "Dockerfile.a5")
+        self.assertEqual(r["platforms"]["a5"]["image_created"], "2026-07-27T15:39:42Z")
+
+    def test_build_info_missing_is_not_backfilled(self):
+        bi = {
+            "schema_version": 2, "build": {"dockerfile": "Dockerfile.a3"},
+            "components": {
+                "cann": {"version": "not found"},
+                "vllm": {"version": "0.35.0+empty"},
+                "torch": {"version": "unknown"},
+                "framework_pt_adapter": {"version": ""},
+                "mooncake": {"version": "not found"},
+            },
+        }
+        groups = {"v0.35.0rc1": [self._tag("v0.35.0rc1-a3")]}
+        cfg = {"env": ["ASCEND_TOOLKIT_HOME=/usr/local/Ascend/cann-8.0.0",
+                       "VLLM_TAG=v0.1.0"],
+               "history": [{"created_by": "ARG VLLM_TAG=v0.1.0", "empty_layer": True}],
+               "layers": [], "layer_sizes": []}
+        rows = self._build(
+            groups, cfg, {"v0.35.0rc1-a3": bi},
+            releases={"v0.35.0rc1": "aligns with upstream vLLM v0.99.0"},
+            req={"torch": "9.9.9", "torch_npu": "9.9.9.post1", "src": "requirements(测试)"})
+        r = rows[0]
+        self.assertEqual(r["cann"], "")                 # 不回退 env
+        self.assertEqual(r["pytorch"], "")              # 不回退 requirements
+        self.assertEqual(r["pytorch-ascend"], "")
+        self.assertEqual(r["vllm"], "0.35.0")           # build-info 有就用 build-info
+        self.assertEqual(r["source"], "自动(build-info)")
+        self.assertEqual(r["evidence"], ["build-info"])
+        self.assertNotIn("cann", r["components"])
+        self.assertNotIn("torch", r["components"])
+        self.assertIn("cann", r["platforms"]["a3"]["missing"])
+        self.assertIn("torch", r["platforms"]["a3"]["missing"])
+        self.assertIn("torch_npu", r["platforms"]["a3"]["missing"])
+
+    def test_multi_platform_platforms_no_cross_fill(self):
+        groups = {"v0.35.0rc1": [
+            self._tag("v0.35.0rc1", "sha256:" + "1" * 64),
+            self._tag("v0.35.0rc1-a3", "sha256:" + "2" * 64),
+            self._tag("v0.35.0rc1-a5", "sha256:" + "3" * 64),
+        ]}
+        cfg = {"env": ["ASCEND_TOOLKIT_HOME=/usr/local/Ascend/cann-8.0.0"],
+               "history": [], "layers": [], "layer_sizes": []}
+        bis = {"v0.35.0rc1": self.BI_A2,
+               "v0.35.0rc1-a3": self.BI_A3,
+               "v0.35.0rc1-a5": self.BI_A5}
+        r = self._build(groups, cfg, bis)[0]
+        # 聚合行沿用代表 tag（无后缀）的 build-info
+        self.assertEqual(r["platform"], "a2")
+        self.assertEqual(r["tag"], "v0.35.0rc1")
+        self.assertNotIn("deep_gemm_ascend", r["components"])
+        # platforms 覆盖每个 tag；平台专属项不互相覆盖/回填
+        self.assertEqual(set(r["platforms"]), {"a2", "a3", "a5"})
+        self.assertEqual(r["platforms"]["a2"]["tag"], "v0.35.0rc1")
+        self.assertEqual(r["platforms"]["a3"]["tag"], "v0.35.0rc1-a3")
+        self.assertEqual(r["platforms"]["a5"]["tag"], "v0.35.0rc1-a5")
+        self.assertEqual(r["platforms"]["a5"]["components"]["deep_gemm_ascend"]["version"],
+                         "1.2.3")
+        self.assertNotIn("deep_gemm_ascend", r["platforms"]["a3"]["components"])
+        self.assertNotIn("deep_gemm_ascend", r["platforms"]["a2"]["components"])
+        self.assertNotIn("flash_attn_npu", r["platforms"]["a3"]["components"])
+        self.assertIn("flash_attn_npu", r["platforms"]["a3"]["missing"])
+        self.assertNotIn("flash_attn_npu", r["platforms"]["a5"]["components"])
+
+    def test_multi_platform_missing_build_info_marked(self):
+        groups = {"v0.35.0rc1": [
+            self._tag("v0.35.0rc1", "sha256:" + "1" * 64),
+            self._tag("v0.35.0rc1-a3", "sha256:" + "2" * 64),
+            self._tag("v0.35.0rc1-a5", "sha256:" + "3" * 64),
+        ]}
+        cfg = {"env": ["ASCEND_TOOLKIT_HOME=/usr/local/Ascend/cann-8.0.0"],
+               "history": [], "layers": [], "layer_sizes": []}
+        r = self._build(groups, cfg, {"v0.35.0rc1-a5": self.BI_A5})[0]
+        # 代表 tag 无 build-info：聚合行走旧回退
+        self.assertEqual(r["cann"], "8.0.0")
+        self.assertIn("镜像env", r["source"])
+        # platforms 仍覆盖每个 tag；无 build-info 的标缺失，不拿 a5 的组件回填
+        self.assertEqual(set(r["platforms"]), {"a2", "a3", "a5"})
+        for key in ("a2", "a3"):
+            self.assertEqual(r["platforms"][key]["components"], {})
+            self.assertEqual(r["platforms"][key]["missing"], ["build-info"])
+            self.assertEqual(r["platforms"][key]["dockerfile"], "")
+        self.assertEqual(r["platforms"]["a5"]["components"]["deep_gemm_ascend"]["version"],
+                         "1.2.3")
+
+    def test_old_image_fallback_unchanged_with_evidence(self):
+        groups = {"v0.23.0": [self._tag("v0.23.0")]}
+        cfg = {"env": ["ASCEND_TOOLKIT_HOME=/usr/local/Ascend/cann-9.1.0"],
+               "history": [{"created_by": "ARG VLLM_TAG=v0.23.0", "empty_layer": True}],
+               "layers": [], "layer_sizes": []}
+        rows = self._build(
+            groups, cfg, {},
+            releases={"v0.23.0": "aligns with upstream vLLM v0.23.0"},
+            req={"torch": "2.10.0", "torch_npu": "2.10.0.post4",
+                 "src": "requirements(本地快照)"})
+        r = rows[0]
+        self.assertEqual(r["cann"], "9.1.0")
+        self.assertEqual(r["vllm"], "0.23.0")
+        self.assertEqual(r["pytorch"], "2.10.0")
+        self.assertEqual(r["pytorch-ascend"], "2.10.0.post4")
+        self.assertIn("镜像env", r["source"])
+        self.assertIn("镜像buildkit(VLLM_TAG)", r["source"])
+        self.assertIn("requirements", r["source"])
+        self.assertEqual(r["evidence"], ["image history", "env", "requirements"])
+        self.assertNotIn("platforms", r)
+        self.assertNotIn("components", r)
+
+    def test_old_multi_platform_no_build_info_marks_missing(self):
+        groups = {"v0.18.0": [
+            self._tag("v0.18.0", "sha256:" + "1" * 64),
+            self._tag("v0.18.0-a3", "sha256:" + "2" * 64),
+        ]}
+        cfg = {"env": ["ASCEND_TOOLKIT_HOME=/usr/local/Ascend/cann-8.5.1"],
+               "history": [], "layers": [], "layer_sizes": []}
+        r = self._build(groups, cfg, {})[0]
+        self.assertEqual(r["cann"], "8.5.1")          # 旧回退仍生效
+        self.assertEqual(set(r["platforms"]), {"a2", "a3"})
+        for key in ("a2", "a3"):
+            self.assertEqual(r["platforms"][key]["components"], {})
+            self.assertEqual(r["platforms"][key]["missing"], ["build-info"])
+            self.assertEqual(r["platforms"][key]["dockerfile"], "")
+        self.assertEqual(r["platforms"]["a2"]["tag"], "v0.18.0")
+        self.assertEqual(r["platforms"]["a3"]["tag"], "v0.18.0-a3")
+
+    def test_old_image_mooncake_source_from_history(self):
+        groups = {"v0.18.0": [self._tag("v0.18.0")]}
+        history = [
+            {"created_by": 'ARG MOONCAKE_TAG="v0.3.9"', "empty_layer": True},
+            {"created_by": "RUN |2 MOONCAKE_TAG=v0.3.9 /bin/bash -c git clone --depth 1 "
+                           "--branch ${MOONCAKE_TAG} https://github.com/kvcache-ai/Mooncake "
+                           "/vllm-workspace/Mooncake && cd /vllm-workspace/Mooncake && "
+                           "cmake .. -DUSE_ASCEND_DIRECT=ON", "empty_layer": False},
+        ]
+        cfg = {"env": ["ASCEND_TOOLKIT_HOME=/usr/local/Ascend/cann-8.5.1"],
+               "history": history, "layers": [], "layer_sizes": []}
+        rows = self._build(groups, cfg, {},
+                           releases={"v0.18.0": "aligns with upstream vLLM v0.18.0"})
+        r = rows[0]
+        self.assertEqual(r["components"]["mooncake"]["version"], "v0.3.9")
+        self.assertEqual(r["components"]["mooncake"]["raw_version"], "v0.3.9")
+        self.assertEqual(r["install_method"], "source")
+        self.assertEqual(r["source_url"], "https://github.com/kvcache-ai/Mooncake")
+        self.assertIn("image history", r["evidence"])
+        self.assertEqual(r["vllm"], "0.18.0")
+
+    def test_old_image_mooncake_pip_from_history(self):
+        groups = {"v0.23.0": [self._tag("v0.23.0")]}
+        history = [
+            {"created_by": "ARG MOONCAKE_TAG=0.3.11.post1", "empty_layer": True},
+            {"created_by": "RUN |2 MOONCAKE_TAG=0.3.11.post1 /bin/bash -c python3 -m pip "
+                           "install mooncake-transfer-engine-npu==${MOONCAKE_TAG} "
+                           "--extra-index-url https://mirrors.aliyun.com/pypi/web/simple",
+             "empty_layer": False},
+        ]
+        cfg = {"env": ["ASCEND_TOOLKIT_HOME=/usr/local/Ascend/cann-9.1.0"],
+               "history": history, "layers": [], "layer_sizes": []}
+        r = self._build(groups, cfg, {})[0]
+        self.assertEqual(r["components"]["mooncake"]["version"], "0.3.11.post1")
+        self.assertEqual(r["install_method"], "pip")
+        self.assertNotIn("source_url", r)
+
+    def test_old_image_no_mooncake_not_fabricated(self):
+        groups = {"v0.9.0-dsv3.2": [self._tag("v0.9.0-dsv3.2")]}
+        history = [{"created_by": "RUN if [ -f ./mooncake*.whl ]; then pip install "
+                                  "./mooncake*.whl; fi", "empty_layer": False}]
+        cfg = {"env": [], "history": history, "layers": [], "layer_sizes": []}
+        r = self._build(groups, cfg, {})[0]
+        self.assertNotIn("components", r)
+        self.assertNotIn("install_method", r)
+        self.assertNotIn("source_url", r)
+
+    def test_mooncake_survives_config_cache(self):
+        groups = {"v0.18.0": [self._tag("v0.18.0", "sha256:" + "a" * 64)]}
+        history = [
+            {"created_by": 'ARG MOONCAKE_TAG="v0.3.9"', "empty_layer": True},
+            {"created_by": "RUN git clone --branch ${MOONCAKE_TAG} "
+                           "https://github.com/kvcache-ai/Mooncake /m", "empty_layer": False},
+        ]
+        cfg = {"env": ["ASCEND_TOOLKIT_HOME=/usr/local/Ascend/cann-8.5.1"],
+               "history": history, "layers": [], "layer_sizes": []}
+        r1 = self._build(groups, cfg, {})[0]
+        self.assertEqual(r1["components"]["mooncake"]["version"], "v0.3.9")
+        # 第二轮：config 缓存命中，不再拉镜像 config；mooncake 仍从缓存 history 提取
+        with mock.patch("build_companion_matrix.default_cache_dir",
+                        return_value=self.cache_dir), \
+                mock.patch("build_companion_matrix.fetch_image_config",
+                           side_effect=AssertionError("config 缓存命中不应探测")), \
+                mock.patch("build_companion_matrix.fetch_build_info",
+                           side_effect=AssertionError("无 layers 不应补拉 build-info")), \
+                mock.patch("build_companion_matrix.fetch_pta_from_requirements",
+                           return_value={"torch": "", "torch_npu": "", "src": ""}), \
+                mock.patch("build_companion_matrix.resolve_tag_commits",
+                           return_value={}):
+            r2 = bm.build_rows(groups, {}, "T")[0]
+        self.assertEqual(r2["cann"], "8.5.1")
+        self.assertEqual(r2["components"]["mooncake"]["version"], "v0.3.9")
+        self.assertEqual(r2["install_method"], "source")
+
+    def test_merge_preserves_build_info_fields(self):
+        auto = [{
+            "vllm-ascend": "v0.35.0rc1", "vllm": "0.35.0", "cann": "9.3.0.P253",
+            "pytorch": "2.13.0", "pytorch-ascend": "2.13.0.post1", "npu-driver": "",
+            "source": "自动(build-info)", "evidence": ["build-info"],
+            "platform": "a3", "tag": "v0.35.0rc1-a3",
+            "components": {"cann": {"version": "9.3.0.P253"}},
+            "platforms": {"a3": {"tag": "v0.35.0rc1-a3", "components": {}}},
+        }]
+        manual = [{
+            "vllm-ascend": "v0.35.0rc1", "vllm": "0.35.0-manual", "cann": "",
+            "pytorch": "", "pytorch-ascend": "", "npu-driver": "", "notes": "人工",
+            "source": "人工",
+        }]
+        row = bm.merge_with_manual(auto, manual)[0]
+        self.assertEqual(row["vllm"], "0.35.0-manual")       # 人工非空优先
+        self.assertEqual(row["cann"], "9.3.0.P253")          # 自动补空
+        self.assertEqual(row["components"], auto[0]["components"])
+        self.assertEqual(row["platforms"], auto[0]["platforms"])
+        self.assertEqual(row["evidence"], ["build-info"])
+        self.assertEqual(row["platform"], "a3")
+        self.assertEqual(row["tag"], "v0.35.0rc1-a3")
+
+    def test_report_gaps_distinguishes_build_info_and_old(self):
+        import contextlib
+        import io
+
+        rows = [
+            {"vllm-ascend": "v0.35.0rc1", "vllm": "0.35.0", "cann": "9.3.0.P253",
+             "pytorch": "", "pytorch-ascend": "", "source": "自动(build-info)",
+             "evidence": ["build-info"], "components": {"cann": {"version": "9.3.0.P253"}}},
+            {"vllm-ascend": "v0.18.0", "vllm": "0.18.0", "cann": "8.5.1",
+             "pytorch": "", "pytorch-ascend": "", "source": "自动(cann=镜像env)",
+             "evidence": ["env"]},
+        ]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            n = bm.report_gaps(rows)
+        out = buf.getvalue()
+        self.assertEqual(n, 2)
+        self.assertIn("build-info 行 1", out)
+        self.assertIn("旧镜像行 1", out)
+        self.assertIn("build-info 明确 not found/缺失", out)
+        self.assertIn("旧镜像无 build-info", out)
+
+    def test_validate_build_info_versions_not_cleared(self):
+        rows = [{
+            "vllm-ascend": "v0.35.0rc1", "vllm": "0.35.0", "cann": "9.3.0.P253",
+            "pytorch": "2.13.0", "pytorch-ascend": "2.13.0.post1", "npu-driver": "",
+            "source": "自动(build-info)", "evidence": ["build-info"],
+        }]
+        self.assertEqual(bm.validate_version_fields(rows), 0)
+        self.assertEqual(rows[0]["cann"], "9.3.0.P253")
+        self.assertEqual(rows[0]["pytorch-ascend"], "2.13.0.post1")
+        self.assertTrue(bm._VERSION_VALID_RE.match("9.3.0-beta.2"))
+        self.assertTrue(bm._VERSION_VALID_RE.match("8.1.RC2"))
+        self.assertFalse(bm._VERSION_VALID_RE.match("latest"))
+
+
 if __name__ == "__main__":
     unittest.main()

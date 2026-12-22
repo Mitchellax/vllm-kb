@@ -13,10 +13,10 @@
 | `embedding` | 向量嵌入端点（OpenAI 兼容 `/v1/embeddings`）：地址、模型（默认 bge-m3）、维度、批量与超时 |
 | `chunking` | 分块尺寸与重叠（默认 4000/200 字符） |
 | `storage` | 各存储产物的路径（向量库、SQLite、canonical、代码仓、图、审核库、缓存） |
-| `code` | 代码快照来源仓与精选版本列表（留空=全部 tag）、下载并发 |
+| `code` | 代码快照来源仓与版本策略：`repos[]` 多仓 profile（`id/host/repo/min_version/include_rc/main_ref/index_dirs` 等；**最早版本**下限，不用最近 N；`vllm-ascend` 含 rc，其余只 release；每仓常驻 `main` 分支）；旧 `repo/versions/download_workers` 兼容保留 |
 | `code_graph` | gh-puller 代码图谱外接（默认关闭），见 [graph.md](graph.md) |
 | `confidence` | 置信度各因子权重与阈值，见 [confidence.md](confidence.md)；`lanes` 段按检索分道覆盖参数（见 [retrieval.md](retrieval.md)） |
-| `retrieval` | 召回数量（向量/全文各 50、终排 10）、同文档去重、未解决问题优先；`lanes` 段按分道覆盖互串配额/召回扩容/FTS 上限 |
+| `retrieval` | 召回数量（向量/全文各 50、终排 10）、同文档去重、未解决问题优先；`lanes` 段按分道覆盖互串配额/召回扩容/FTS 上限；`default_repos`（repo 未指定时的默认仓，默认 `["vllm-ascend"]`，不默认全量）、`allow_all_repos`（默认 false，`repo=all` 需显式允许，all 暂缓） |
 | `api` | 检索服务监听地址与端口（默认 127.0.0.1:8000） |
 | `verify` | 验收脚本使用的查询样例 |
 | `logging` | 总日志：打屏默认开，落盘按 10MB 分卷滚动 |
@@ -38,6 +38,7 @@ config 允许尾部注释字段（`_comment_*` 键）存在，模板里的长注
 | 变量 | 用途 |
 |---|---|
 | `GITHUB_TOKEN` | GitHub 采集（未认证限流 60 次/小时） |
+| `GITCODE_TOKEN` | GitCode/AtomGit 采集 PAT（匿名共享限流，采集必须带；默认 400/分、4000/时） |
 | `EMBEDDING_API_KEY` | 嵌入服务 key（变量名可由 `embedding.api_key_env` 改） |
 | `OCR_API_KEY` | OCR 服务 key（可选，custom/openai 模式带 Bearer 头） |
 

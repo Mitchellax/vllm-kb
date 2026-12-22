@@ -15,6 +15,55 @@ if TYPE_CHECKING:
     from .api import _AppContext  # noqa: F401
 
 
+def split_repo_version(spec: str, default_repo: Optional[str] = None,
+                       repo_ids=()) -> tuple[Optional[str], str]:
+    """拆分跨命名空间/跨仓 diff 的版本参数。
+
+    支持形态（镜像 tag 不含冒号，故不会误拆普通版本号）：
+    - `vllm-ascend:{版本}` / `vllm:{版本}` / 配置 profile id（含 `cann/hccl:{版本}`）
+      → (repo, 版本)；profile id 里可带 `/`，按最长匹配避免 `cann` 抢 `cann/hccl`；
+    - `img:{tag}`            → (img:{tag}, {tag})（该命名空间的版本键就是镜像 tag）
+    - `fork:{model}@{sha12}` → (fork:{model}, {sha12})
+    - `fork:{model}`         → (fork:{model}, '')：留空表示"用该命名空间唯一版本"，
+                               多于一个版本时由调用方提示补 @{sha12}
+    - 其它 `{前缀}:{版本}`（如未传 repo_ids 的 `mooncake:0.3.9`）→ 也按 profile id 拆
+      （git tag 不允许冒号，故不会误拆普通版本号）
+    - 无冒号                   → (default_repo, 原样版本号)
+
+    `repo_ids` 传配置里的 code.repos[].id；模块级函数便于单测，端点内会动态传入。
+    """
+    spec = str(spec or "")
+    if spec.startswith("img:"):
+        return spec, spec[4:]
+    if spec.startswith("fork:"):
+        body = spec[5:]
+        if "@" in body:
+            model, ver = body.split("@", 1)
+            return f"fork:{model}", ver
+        return spec, ""
+    ids: list[str] = []
+    for ns in ("vllm-ascend", "vllm"):
+        if ns not in ids:
+            ids.append(ns)
+    for ns in repo_ids or ():
+        if ns and ns not in ids:
+            ids.append(ns)
+    for ns in sorted(ids, key=len, reverse=True):
+        if spec.startswith(ns + ":"):
+            return ns, spec[len(ns) + 1:]
+    # 未显式传 repo_ids 时也支持 profile id（mooncake:0.3.9、cann/hccl:0.18.0 等）；
+    # git tag 不允许冒号，剩余 `前缀:版本` 都按命名空间前缀拆（fork:/img: 已在上方处理）。
+    if ":" in spec:
+        prefix, rest = spec.split(":", 1)
+        if prefix and rest:
+            return prefix, rest
+    return default_repo, spec
+
+
+# 兼容旧命名（旧实现是 register 内的局部函数；现在模块级暴露便于测试）
+_split_repo_version = split_repo_version
+
+
 class CodeSearchRequest(BaseModel):
     keyword: str
     version: Optional[str] = None
@@ -31,8 +80,11 @@ def register(app, ctx) -> None:
     cfg = ctx.cfg
 
     def _code_index_for(repo: Optional[str]):
-        """按 repo 取代码仓访问器：vllm-ascend（默认）| vllm | fork:{model} | img:{tag}。
+        """按 repo 取代码仓访问器：legacy + 配置 profile + fork/img 命名空间。
 
+        - legacy：vllm-ascend（默认，data/code/）| vllm（data/code/vllm/）；
+        - 配置 profile：cfg.code.repos[].id（如 mooncake / cann/hccl / Ascend/pytorch），
+          动态白名单，未配置的 repo 一律返回 None（/code/versions 空、其余 503）；
         - fork:{model}：0day 开发分支的 **vllm 源码**快照（data/code/forks/{model}/）；
         - img:{tag}：0day 镜像内 **vllm-ascend 插件源码**（data/code/images/{tag}/）；
         - img（无 tag）：聚合视图，只用于 /code/versions 列举（其余端点需带 tag）。
@@ -40,10 +92,11 @@ def register(app, ctx) -> None:
         两个命名空间都与官方 rc/release 版本物理隔离——必须显式传前缀才会命中，
         默认检索永不混入 0day 代码。
         """
-        from .code_index import CodeIndexError, VersionedCode
+        from .code_index import CodeIndexError, VersionedCode, configured_repo_ids
 
         r = repo or "vllm-ascend"
-        if r not in ("vllm-ascend", "vllm") and not r.startswith(("fork:", "img:")):
+        allowed = {"vllm-ascend", "vllm"} | set(configured_repo_ids(cfg))
+        if r not in allowed and not r.startswith(("fork:", "img:")):
             return None
         try:
             return VersionedCode(cfg, repo=r)
@@ -53,6 +106,29 @@ def register(app, ctx) -> None:
             return None
         except Exception:
             return None
+
+    def _all_repo_ids() -> list[str]:
+        """repo=all 覆盖范围：旧两仓（vllm-ascend + vllm）+ 配置的 profile（去重保序）。"""
+        from .code_index import configured_repo_ids
+
+        ids = ["vllm-ascend", "vllm"]
+        for rid in configured_repo_ids(cfg):
+            if rid not in ids:
+                ids.append(rid)
+        return ids
+
+    def _version_meta(ci, version: Optional[str]) -> dict:
+        """取版本元信息（commit/date）；版本为空/无 meta 时返回空串（不抛错）。"""
+        if not version:
+            return {"commit": "", "date": ""}
+        try:
+            info = ci.version_info(version)
+        except Exception:
+            info = {}
+        return {
+            "commit": str((info or {}).get("commit") or ""),
+            "date": str((info or {}).get("date") or ""),
+        }
 
     def _code_call(fn, *args, **kwargs):
         """统一代码仓调用异常处理：
@@ -90,23 +166,61 @@ def register(app, ctx) -> None:
             }
         if r == "all":
             by_repo = {}
-            for rp in ("vllm-ascend", "vllm"):
-                ci2 = _code_index_for(rp)
+            for rp in _all_repo_ids():
+                try:
+                    ci2 = _code_index_for(rp)
+                except HTTPException:
+                    ci2 = None
                 by_repo[rp] = ci2.available_versions if ci2 else []
-            merged = sorted(set(by_repo["vllm-ascend"]) | set(by_repo["vllm"]))
+            from .code_index import version_sort_key
+
+            merged = sorted({v for vs in by_repo.values() for v in vs},
+                            key=lambda v: (version_sort_key(v), v))
             return {"repo": "all", "versions": merged, "by_repo": by_repo,
-                    "note": ("vllm-ascend + vllm 联合列举（vllm 版本 = 配套矩阵对应）；"
-                             "检索用 repo=all，fork/img 命名空间用显式前缀")}
+                    "note": ("多仓联合列举（默认两仓 vllm-ascend + vllm；配置的 "
+                             "code.repos 自动纳入）；检索用 repo=all，fork/img 命名空间用显式前缀")}
         ci = _code_index_for(repo)
         if ci is None:
             return {"repo": r, "versions": [],
                     "note": "code_index 未初始化（检查 config.storage.code_root）"}
-        payload = {"repo": r, "versions": ci.available_versions,
-                   "note": "预存版本源码快照；未列的版本请先运行 scripts/build_code_snapshots.py 或 build_vllm_snapshots.py"}
+        versions = ci.available_versions
+        version_details = []
+        for v in versions:
+            info = ci.version_info(v)
+            version_details.append({
+                "version": v,
+                "date": str(info.get("date") or ""),
+                "commit": str(info.get("commit") or ""),
+                "ref": str(info.get("ref") or ""),
+                "commit_date": str(info.get("commit_date") or ""),
+            })
+        branches = ci.branches
+        main_info = ci.version_info("main") if "main" in versions else None
+        payload = {
+            "repo": r,
+            "versions": versions,
+            # 旧字段兼容：versions 仍是版本字符串列表（client/SKILL 与旧测试依赖）；
+            # 日期/commit 放 version_details；branches/main 给出分支与日期。
+            "version_details": version_details,
+            "branches": branches,
+            "main": main_info,
+            "note": ("预存版本源码快照（含 main 分支）；未列的版本请先运行 "
+                     "scripts/build_repo_snapshots.py（多仓 profile）或旧脚本 "
+                     "build_code_snapshots.py / build_vllm_snapshots.py"),
+        }
         meta_path = ci.root / "meta.json"
-        if r.startswith(("fork:", "img:")) and meta_path.exists():
+        if meta_path.exists():
             try:
-                payload["meta"] = _json.loads(meta_path.read_text(encoding="utf-8"))
+                meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+                if r.startswith(("fork:", "img:")):
+                    payload["meta"] = meta
+                elif isinstance(meta, dict):
+                    # 多仓根 meta 的 versions/main/branches 已在上面结构化返回；
+                    # 这里只留轻量来源信息（避免 client 把整份清单打印出来）。
+                    payload["meta"] = {
+                        k: v for k, v in meta.items()
+                        if k not in ("versions", "main", "branches")
+                    }
             except Exception:
                 pass
         if r.startswith("fork:"):
@@ -115,6 +229,9 @@ def register(app, ctx) -> None:
         elif r.startswith("img:"):
             payload["note"] = ("镜像插件源码快照（版本键 = 镜像 tag = "
                                f"{r[4:]}）；预存请运行 scripts/build_image_snapshots.py --tag {r[4:]}")
+        elif r not in ("vllm-ascend", "vllm"):
+            payload["note"] = ("预存版本源码快照（含 main 分支）；未列的版本请先运行 "
+                               f"scripts/build_repo_snapshots.py --repo-id {r}")
         return payload
 
     @app.post("/code/search")
@@ -127,7 +244,8 @@ def register(app, ctx) -> None:
           输出各版本行号便于对比"哪个版本引入/移动了该代码"；
         - repo=all：**vllm-ascend + vllm 联合检索**（2026-10 业务维护反馈：vllm 与 va
           拆开定位"缺哪边都不太好"——一次查两仓并标注来源，命中按 repo 分组）；
-          fork:/img: 命名空间版本键不同，保持显式前缀检索。
+          配置了 code.repos 时自动纳入；fork:/img: 命名空间版本键不同，保持显式前缀检索。
+        - 响应带 version/commit/date（能取到则填，取不到空串）；repo=all 的每个 part 也带。
         """
         repo = req.repo
         if repo == "all":
@@ -135,47 +253,54 @@ def register(app, ctx) -> None:
         ci = _code_index_for(repo)
         if ci is None:
             raise HTTPException(status_code=503, detail="code_index 未初始化（运行 scripts/build_code_snapshots.py）")
-        if req.kind == "msg":
-            hits = _code_call(ci.search_messages, req.keyword, req.version, limit=req.limit or 20)
-            return {"mode": "message_index", "symbol": req.keyword, "repo": repo or "vllm-ascend",
-                    "version": req.version, "hits": hits}
-        symbols = _code_call(ci.search_symbols, req.keyword, req.version, limit=req.limit or 20,
-                             kind=req.kind)
-        if symbols and not req.per_version:
-            return {"mode": "symbol_index", "symbol": req.keyword, "repo": repo or "vllm-ascend",
-                    "version": req.version, "hits": symbols}
-        greps = _code_call(ci.grep, req.keyword, req.version, limit=req.limit or 20,
-                           path_sub=req.path, per_version=bool(req.per_version))
-        mode = "grep" if not req.per_version else "grep_per_version"
-        return {"mode": mode, "symbol": req.keyword, "repo": repo or "vllm-ascend",
-                "version": req.version, "hits": greps}
+        part = _code_search_one(ci, req)
+        return {"mode": part["mode"], "symbol": req.keyword, "repo": repo or "vllm-ascend",
+                "version": req.version, "commit": part.get("commit", ""),
+                "date": part.get("date", ""), "hits": part["hits"]}
 
     def _code_search_one(ci, req) -> dict:
-        """单仓检索（repo=all 聚合的每仓部分）：与 code_search 单仓路径同逻辑。"""
+        """单仓检索（单仓与 repo=all 共用）：返回 mode/hits + commit/date。"""
+        meta = _version_meta(ci, req.version)
         if req.kind == "msg":
             hits = _code_call(ci.search_messages, req.keyword, req.version, limit=req.limit or 20)
-            return {"mode": "message_index", "hits": hits}
+            return {"mode": "message_index", "hits": hits, **meta}
         symbols = _code_call(ci.search_symbols, req.keyword, req.version, limit=req.limit or 20,
                              kind=req.kind)
         if symbols and not req.per_version:
-            return {"mode": "symbol_index", "hits": symbols}
+            return {"mode": "symbol_index", "hits": symbols, **meta}
         greps = _code_call(ci.grep, req.keyword, req.version, limit=req.limit or 20,
                            path_sub=req.path, per_version=bool(req.per_version))
-        return {"mode": "grep_per_version" if req.per_version else "grep", "hits": greps}
+        return {"mode": "grep_per_version" if req.per_version else "grep",
+                "hits": greps, **meta}
 
     def _code_search_multi(req) -> dict:
-        """repo=all：vllm-ascend + vllm 两仓联合检索，结果按 repo 分组。"""
+        """repo=all：旧两仓 + 配置 profile 联合检索，结果按 repo 分组。"""
         results = []
-        for rp in ("vllm-ascend", "vllm"):
-            ci = _code_index_for(rp)
+        for rp in _all_repo_ids():
+            try:
+                ci = _code_index_for(rp)
+            except HTTPException as e:
+                results.append({"repo": rp, "note": str(e.detail), "hits": []})
+                continue
             if ci is None:
                 results.append({"repo": rp, "note": "code_index 未初始化", "hits": []})
                 continue
-            part = _code_search_one(ci, req)
+            try:
+                part = _code_search_one(ci, req)
+            except HTTPException as e:
+                # 某仓未建索引/版本未预存：不拖垮整个 all，标注该仓后继续
+                results.append({"repo": rp, "note": str(e.detail), "hits": []})
+                continue
             part["repo"] = rp
             results.append(part)
+        # 顶层 commit/date：仅当所有仓都能取到且一致时才填（跨仓通常不同，留空避免误导）
+        commits = [str(p.get("commit") or "") for p in results]
+        dates = [str(p.get("date") or "") for p in results]
+        commit = commits[0] if commits and all(commits) and len(set(commits)) == 1 else ""
+        date = dates[0] if dates and all(dates) and len(set(dates)) == 1 else ""
         return {"mode": "multi_repo", "symbol": req.keyword, "repo": "all",
-                "version": req.version, "results": results}
+                "version": req.version, "commit": commit, "date": date,
+                "results": results}
 
     @app.get("/code/file")
     def code_file(version: str, path: str, max_chars: int = 20000, repo: Optional[str] = None):
@@ -186,31 +311,15 @@ def register(app, ctx) -> None:
         text = _code_call(ci.read_file, version, path, max_chars)
         if text is None:
             raise HTTPException(status_code=404, detail=f"{version}:{path} 不存在（repo={repo or 'vllm-ascend'}）")
-        return {"version": version, "repo": repo or "vllm-ascend", "path": path, "content": text}
+        meta = _version_meta(ci, version)
+        return {"version": version, "repo": repo or "vllm-ascend", "path": path,
+                "content": text, "commit": meta["commit"], "date": meta["date"]}
 
     def _split_repo_version(spec: str, default_repo: Optional[str]) -> tuple[Optional[str], str]:
-        """拆分跨命名空间 diff 的版本参数。
+        """端点内拆分：动态传入配置 profile id（支持 cann/hccl:0.18.0）。"""
+        from .code_index import configured_repo_ids
 
-        支持形态（镜像 tag 不含冒号，故不会误拆普通版本号）：
-        - `vllm-ascend:{版本}` / `vllm:{版本}` → (repo, 版本)
-        - `img:{tag}`            → (img:{tag}, {tag})（该命名空间的版本键就是镜像 tag）
-        - `fork:{model}@{sha12}` → (fork:{model}, {sha12})
-        - `fork:{model}`         → (fork:{model}, '')：留空表示"用该命名空间唯一版本"，
-                                   多于一个版本时由调用方提示补 @{sha12}
-        - 其它                   → (default_repo, 原样版本号)
-        """
-        for ns in ("vllm-ascend", "vllm"):
-            if spec.startswith(ns + ":"):
-                return ns, spec[len(ns) + 1:]
-        if spec.startswith("img:"):
-            return spec, spec[4:]
-        if spec.startswith("fork:"):
-            body = spec[5:]
-            if "@" in body:
-                model, ver = body.split("@", 1)
-                return f"fork:{model}", ver
-            return spec, ""
-        return default_repo, spec
+        return split_repo_version(spec, default_repo, configured_repo_ids(cfg))
 
     @app.get("/code/diff")
     def code_diff(version1: str, version2: str, path: str,
@@ -222,7 +331,9 @@ def register(app, ctx) -> None:
         - 跨命名空间：版本参数带前缀，如 `diff img:glm5.2 vllm-ascend:0.23.0 <path>`
           —— "这个 0day 镜像的插件代码相对官方同基线改了什么"；
           `fork:{model}@{sha12}` 亦可与官方版本对比；
+          多仓 profile 亦可带前缀（如 `cann/hccl:0.18.0` / `mooncake:main`）；
         - `--keyword` 只显示含关键词的差异行。
+        - 响应带 version1/version2、commit1/commit2、date1/date2 与 versions 明细。
         """
         import difflib
 
@@ -273,9 +384,23 @@ def register(app, ctx) -> None:
             else:
                 out.append(line)
                 shown += 1
+        m1 = _version_meta(ci1, ver1)
+        m2 = _version_meta(ci2, ver2)
+        r1 = repo1 or "vllm-ascend"
+        r2 = repo2 or "vllm-ascend"
         return {
             "path": path, "v1": version1, "v2": version2,
-            "repo": repo1 or "vllm-ascend", "repo2": repo2 or "vllm-ascend",
+            "repo": r1, "repo2": r2,
+            # 单值 version/commit/date 取新侧（v2），便于统一消费；两侧明细见
+            # version1/version2、commit1/commit2、date1/date2 与 versions。
+            "version": ver2, "commit": m2["commit"], "date": m2["date"],
+            "version1": ver1, "version2": ver2,
+            "commit1": m1["commit"], "commit2": m2["commit"],
+            "date1": m1["date"], "date2": m2["date"],
+            "versions": [
+                {"repo": r1, "version": ver1, "commit": m1["commit"], "date": m1["date"]},
+                {"repo": r2, "version": ver2, "commit": m2["commit"], "date": m2["date"]},
+            ],
             "lines1": len(t1), "lines2": len(t2), "keyword": keyword, "context": context,
             "diff": "\n".join(out),
             "note": f"无包含关键词 '{keyword}' 的差异行（v1/v2 该文件可能无差异）"

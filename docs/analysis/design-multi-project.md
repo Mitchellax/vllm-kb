@@ -1,6 +1,6 @@
 # 设计评估：多项目扩展（Mooncake / memcache / CANN）——v4
 
-状态：**方案修订（2026-12-22 晚，含确认项）**。v4 变化：CANN 第一批加入 `shmem` 与
+状态：**方案修订（2026-12-22 晚，含确认项）；P0 已实现**。v4 变化：CANN 第一批加入 `shmem` 与
 `Ascend/pytorch`（torch_npu）；版本选择改为**可配置最早版本**（不用最近 N）；明确
 0.18 已使用 Mooncake 主仓、更早历史不看护；`memfabric` 只记录 build-info 的
 `memfabric-hybrid`，Mooncake 侧 memfabric 是环境变量不单独建模；默认检索仓配置为
@@ -185,7 +185,8 @@ POST /search   repo: str | None      # 逗号分隔多仓；省略 → search.de
   `exclude_dirs`、`extensions`、`max_total_mb`。
 - **选择规则**：版本 >= `min_version` 的 tag；vllm-ascend 含 rc（同 core 的 rc 也纳入），
   其他仓只 release（排除 rc/beta/pre/dev；`.post` 算 release）。**不按时间窗口/最近 N**；
-  现网存量跟着业务/模型走，故用最早版本下限。`min_version` 配到 0.18 之前时告警
+  实际使用时，版本往往跟着业务和模型走，而不是按时间统一淘汰，所以用最早版本下限
+  （`min_version`），而不是"最近 N 个"。`min_version` 配到 0.18 之前时告警
   （mooncake 可能缺失）。
 - **初始 `min_version` 建议**（逐仓可配，待 0.18 行 build-info 回填确认）：
   - vllm-ascend：`v0.18.0`（含 0.18 线 rc）；

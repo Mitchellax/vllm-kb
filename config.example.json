@@ -43,6 +43,35 @@
       "raw_dir": "data/raw/github"
     },
     {
+      "id": "mooncake",
+      "type": "github",
+      "repo": "kvcache-ai/Mooncake",
+      "component": "mooncake",
+      "token": "",
+      "token_env": "GITHUB_TOKEN",
+      "max_issues": 0,
+      "issue_state": "all",
+      "include_prs": true,
+      "fetch_comments": true,
+      "fetch_timeline": true,
+      "deletion_policy": "keep",
+      "enabled": false
+    },
+    {"id": "memcache", "type": "gitcode", "repo": "Ascend/memcache", "component": "memcache", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "memfabric", "type": "gitcode", "repo": "Ascend/memfabric_hybrid", "component": "memfabric", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "Ascend/pytorch", "type": "gitcode", "repo": "Ascend/pytorch", "component": "pytorch-ascend", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/hccl", "type": "gitcode", "repo": "cann/hccl", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/hixl", "type": "gitcode", "repo": "cann/hixl", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/runtime", "type": "gitcode", "repo": "cann/runtime", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/ge", "type": "gitcode", "repo": "cann/ge", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/ops-transformer", "type": "gitcode", "repo": "cann/ops-transformer", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/ops-nn", "type": "gitcode", "repo": "cann/ops-nn", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/opbase", "type": "gitcode", "repo": "cann/opbase", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/asc-devkit", "type": "gitcode", "repo": "cann/asc-devkit", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/shmem", "type": "gitcode", "repo": "cann/shmem", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/asc-tools", "type": "gitcode", "repo": "cann/asc-tools", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {"id": "cann/oam-tools", "type": "gitcode", "repo": "cann/oam-tools", "component": "cann", "token_env": "GITCODE_TOKEN", "max_issues": 0, "issue_state": "all", "include_prs": true, "fetch_comments": true, "fetch_associations": true, "deletion_policy": "keep", "enabled": false},
+    {
       "id": "engineer-troubleshooting",
       "type": "markdown",
       "path": "data/imports/engineer",
@@ -133,7 +162,7 @@
     "graph_path": "data/graph",
     "review_path": "data/review.sqlite3"
   },
-  "_comment_code": "版本化代码仓（code 检索的数据源）。repo: 快照来源仓库。versions: 预存版本列表，留空=构建脚本默认取全部 tag。download_workers: zip 下载并发数。vllm 主仓快照由 scripts/build_vllm_snapshots.py 单独配置（--repo vllm）。",
+  "_comment_code": "版本化代码仓（code 检索的数据源）。repo/versions/download_workers 为旧单仓字段（兼容保留）。repos 为多仓 profile（scripts/build_repo_snapshots.py）：id=检索/API 的 repo 名；host=github|gitcode；min_version=最早版本（可配置，不用最近 N；vllm-ascend 含 rc，其余只 release）；include_rc=true 看护 rc；main_ref 空=自动探测默认分支，每仓常驻 main 快照；每次检索返回 tag 发布日/commit 日期。CANN 固定仓见 docs/analysis/design-multi-project.md；Ascend/pytorch 的 tag 形如 v26.x-pytorch2.9.0，min_version 需按 torch_npu 版本对应关系配置（示例留空=按需启用）。",
   "code": {
     "repo": "vllm-project/vllm-ascend",
     "versions": [
@@ -141,7 +170,26 @@
       "v0.23.0rc1",
       "v0.23.0"
     ],
-    "download_workers": 2
+    "download_workers": 2,
+    "repos": [
+      {"id": "vllm-ascend", "host": "github", "repo": "vllm-project/vllm-ascend", "component": "vllm-ascend", "min_version": "v0.18.0", "include_rc": true},
+      {"id": "vllm", "host": "github", "repo": "vllm-project/vllm", "component": "vllm", "min_version": "v0.18.0"},
+      {"id": "mooncake", "host": "github", "repo": "kvcache-ai/Mooncake", "component": "mooncake", "min_version": "v0.3.8.post1"},
+      {"id": "memcache", "host": "gitcode", "repo": "Ascend/memcache", "component": "memcache", "min_version": "v1.0.4"},
+      {"id": "memfabric", "host": "gitcode", "repo": "Ascend/memfabric_hybrid", "component": "memfabric", "min_version": "v1.0.8"},
+      {"id": "Ascend/pytorch", "host": "gitcode", "repo": "Ascend/pytorch", "component": "pytorch-ascend", "min_version": ""},
+      {"id": "cann/hccl", "host": "gitcode", "repo": "cann/hccl", "component": "cann", "min_version": "v8.5.0"},
+      {"id": "cann/hixl", "host": "gitcode", "repo": "cann/hixl", "component": "cann", "min_version": "v8.5.0"},
+      {"id": "cann/runtime", "host": "gitcode", "repo": "cann/runtime", "component": "cann", "min_version": "v8.5.0"},
+      {"id": "cann/ge", "host": "gitcode", "repo": "cann/ge", "component": "cann", "min_version": "v8.5.0"},
+      {"id": "cann/ops-transformer", "host": "gitcode", "repo": "cann/ops-transformer", "component": "cann", "min_version": "v8.5.0"},
+      {"id": "cann/ops-nn", "host": "gitcode", "repo": "cann/ops-nn", "component": "cann", "min_version": "v8.5.0"},
+      {"id": "cann/opbase", "host": "gitcode", "repo": "cann/opbase", "component": "cann", "min_version": "v8.5.0"},
+      {"id": "cann/asc-devkit", "host": "gitcode", "repo": "cann/asc-devkit", "component": "cann", "min_version": "v8.5.0"},
+      {"id": "cann/shmem", "host": "gitcode", "repo": "cann/shmem", "component": "cann", "min_version": "v8.5.0"},
+      {"id": "cann/asc-tools", "host": "gitcode", "repo": "cann/asc-tools", "component": "cann", "min_version": ""},
+      {"id": "cann/oam-tools", "host": "gitcode", "repo": "cann/oam-tools", "component": "cann", "min_version": ""}
+    ]
   },
   "_comment_code_graph": "代码图谱检索（gh-puller MCP Streamable HTTP 接入）：调用链/数据流/影响面/架构。与 code（本地版本化符号索引）互补不重叠。enabled=false 时 /code-graph/* 端点不注册。base_url+path 是 gh-puller HTTP 端点（默认端口 8787）。不可达时端点 503+引导用 code 命令（不回退本地）。",
   "code_graph": {
@@ -195,7 +243,7 @@
     ],
     "strong_sig_weight_min": 2.5
   },
-  "_comment_retrieval": "default_target_version 兜底；查询时应显式传实际部署的 vLLM 版本或使用 'vllm-ascend:0.18.0 问题' 组件查询。prefer_unresolved_without_resolved: 无强匹配已解决问题时优先列未解决（含规避方案），resolved_min_similarity 为触发阈值。dedupe_by_doc 让同一 issue 只保留最高分 chunk。",
+  "_comment_retrieval": "default_target_version 兜底；查询时应显式传实际部署的 vLLM 版本或使用 'vllm-ascend:0.18.0 问题' 组件查询。default_repos: repo 未指定时的默认检索仓（逗号/列表；默认只查 vllm-ascend，不默认全量）；allow_all_repos=false 时 repo=all 会被拒绝（all 暂缓，CANN 量大需另议）。prefer_unresolved_without_resolved: 无强匹配已解决问题时优先列未解决（含规避方案），resolved_min_similarity 为触发阈值。dedupe_by_doc 让同一 issue 只保留最高分 chunk。",
   "retrieval": {
     "vector_top_k": 50,
     "fts_top_k": 50,
@@ -204,7 +252,9 @@
     "dedupe_by_doc": true,
     "prefer_unresolved_without_resolved": true,
     "resolved_min_similarity": 0.5,
-    "default_target_version": ""
+    "default_target_version": "",
+    "default_repos": ["vllm-ascend"],
+    "allow_all_repos": false
   },
   "_comment_api": "只读检索 API（python scripts/serve_api.py）。结构只读：SQLite mode=ro、向量库写操作抛错、无写端点；agent/skill 只能读，数据更新由用户跑流水线触发。",
   "api": {

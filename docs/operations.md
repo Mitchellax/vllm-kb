@@ -109,6 +109,17 @@ docker/scripts/repull.sh --full        # 连 ppocr 镜像一起重建
   承担），存量库跑一轮 `python scripts/build_kb.py --skip-pull` 重新入库后按新
   默认生效；需要 expert 的手册在审核工作台补标。
 
+- **多仓 repo 列**（2026-12 多项目扩展）：旧库 `docs.repo` 为空时检索仍能按
+  `source_id` 推导并后过滤，但显式 `--repo` 的召回下推需回填后生效：
+
+  ```bash
+  python scripts/backfill_repo.py        # SQLite docs.repo + 向量表 repo 列（幂等）
+  ```
+
+  同样只写元数据列、不重嵌向量；建议停服窗口执行。回填后 `/repos` 可见各仓文档数；
+  旧数据没有 `extra.repo_id` 时按 `source_id` 的 repo 段（`github:`/`gitcode:`）
+  经 sources 配置反查 repo id。
+
 ## 增量水位线修复（2026-12 事故）
 
 **症状**：增量拉取每轮只写入约一页（25 条），某日期段之后的 issue/PR 整段缺失，

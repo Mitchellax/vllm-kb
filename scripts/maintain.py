@@ -69,6 +69,10 @@ _UPDATE_STEPS = [
     ("scripts/build_fork_snapshots.py", [], False, "代码快照（0day fork 镜像，矩阵锁定 SHA）"),
     ("scripts/build_image_snapshots.py", [], False,
      "镜像插件源码提取（0day 镜像内 vllm-ascend 代码，digest 锚幂等）"),
+    # 多仓缓存（2026-12 多项目扩展）：按 config.code.repos 的 min_version/main 分支
+    # 维护 vllm-ascend/vllm/Mooncake/MemCache/MemFabric/CANN/torch_npu 代码快照；
+    # 未配置 code.repos 时快速空跑，不影响旧步骤。
+    ("scripts/build_repo_snapshots.py", [], False, "代码快照（多仓，config.code.repos）"),
 ]
 
 _GRAPH_STEPS = [
@@ -87,6 +91,7 @@ _STEP_KEY = {  # 步骤名 → key（供 --skip-* 过滤）
     "代码快照（vllm 主仓，companion 对应）": "code_snapshots",
     "代码快照（0day fork 镜像，矩阵锁定 SHA）": "code_snapshots",
     "镜像插件源码提取（0day 镜像内 vllm-ascend 代码，digest 锚幂等）": "code_snapshots",
+    "代码快照（多仓，config.code.repos）": "code_snapshots",
 }
 
 

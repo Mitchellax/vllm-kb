@@ -1,6 +1,6 @@
 # 数据来源
 
-知识库的数据来自两个方向：GitHub 社区自动采集，以及业务侧的人工导入。两者在
+知识库的数据来自两个方向：GitHub / GitCode 社区自动采集，以及业务侧的人工导入。两者在
 `config.json` 的 `sources` 列表里声明，列表顺序即构建优先级（vllm-ascend 是主
 知识库，排第一）。每个来源有独立的 id，决定它的原始数据目录与断点文件位置。
 
@@ -43,6 +43,27 @@ issues+PRs 一条端点统一服务端过滤，候选枚举轻量，仅新增/�
 维护统一用 `maintain.py`（deploy/update 已编排好模式选择），细分脚本仅在需要
 精确控制时使用。弱网调优字段（重试预算 `transport_retries`、分页大小等）写在
 来源配置里，中途调整不会让断点失效。
+
+## GitCode 来源（AtomGit）
+
+`type: gitcode` 的来源采集 GitCode（`gitcode.com`，与 AtomGit 同源）仓库的
+issues、PRs、评论与关联关系。字段与 GitHub 来源大体对应：
+
+- `repo`：`owner/name`（如 `Ascend/memcache`、`cann/hccl`、`Ascend/pytorch`）；
+- `token_env`：读取 PAT 的环境变量名（默认 `GITCODE_TOKEN`）；匿名可读但共享限流，
+  采集必须带 token（默认 400 次/分、4000 次/时）；
+- `include_prs`、`fetch_comments`、`fetch_associations`（issue↔PR 关联，建图
+  FIXES/REFERENCES 用；GitCode 没有 GitHub 式 timeline）；
+- `max_issues`、`issue_state`、`deletion_policy` 同 GitHub 来源。
+
+拉取同样走水位线：首次全量枚举（issues + PRs，分页 `per_page=100`），之后按
+`updated_at` 时间窗增量；评论/关联按条目补拉；干净走完才推进水位线。GitCode 没有
+v5 Releases 列表，版本日历由 `/tags` 的 commit 日期生成（`scripts/build_release_calendar.py`）。
+
+固定采集仓（CANN / torch_npu / MemCache / MemFabric / Mooncake）见
+`docs/analysis/design-multi-project.md` 与 `config.example.json` 的 sources 段；
+默认 `enabled: false`，按需打开。`memfabric` 只记录镜像 build-info 的
+`memfabric-hybrid`；Mooncake 侧的 memfabric 是环境变量，不单独建模。
 
 ## 业务来源导入
 

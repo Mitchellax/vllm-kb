@@ -1,6 +1,6 @@
 ---
 name: vllm-kb
-description: 查询 vLLM / vllm-ascend / 昇腾软硬件故障知识库（只读检索，不修改任何数据）。当用户询问 vllm/vllm-ascend 报错、崩溃、挂死、超时、OOM、CUDA/ACL 错误、算子/通信异常，粘贴报错/日志，涉及昇腾硬件状态/命令/文档（HCCL 超时、npu-smi 查询、Atlas 网卡/链路/固件/温度），或问"是否已修复/哪个版本修复/对应版本源码/修复链路"、"知识库有没有某主题文档（如 HCCL 命令参考/排查指南）"时使用；支持签名精确检索、语义检索、标题检索、按标签检索、问题→标签能力发现、版本判断、源码定位、跨版本 diff、修复链路追溯。检索按现场信息定向：报错原文在场直接 signature 查；信息模糊时先泛 search 探路再一次问清版本与报错原文，避免全面探索。触发关键词：vllm、vllm-ascend、ascend、GLM、DeepSeek、报错、错误、异常、崩溃、挂死、卡死、超时、OOM、CUDA、ACL、kernel、算子、通信、日志、修复版本、如何解决、HCCL、npu-smi、hccn_tool、NPU、CANN、Atlas、昇腾、网卡、RDMA、HCCS、链路、带宽、固件、温度、功率、拓扑、vNPU、芯片、命令参考、查询命令、硬件故障、文档、知识库。
+description: 查询 vLLM / vllm-ascend / Mooncake / MemCache / CANN / TorchNPU / 昇腾软硬件故障知识库（只读检索，不修改任何数据）。当用户询问 vllm/vllm-ascend/Mooncake/MemCache/CANN/torch_npu 报错、崩溃、挂死、超时、OOM、CUDA/ACL 错误、算子/通信/传输异常，粘贴报错/日志，涉及昇腾硬件状态/命令/文档（HCCL 超时、npu-smi 查询、Atlas 网卡/链路/固件/温度），或问"是否已修复/哪个版本修复/对应版本源码/修复链路"、"知识库有没有某主题文档（如 HCCL 命令参考/排查指南）"时使用；支持签名精确检索、语义检索、标题检索、按标签检索、问题→标签能力发现、版本判断、版本矩阵依赖查询、源码定位、跨版本 diff、修复链路追溯。检索按现场信息定向：先查版本矩阵确定组件/版本/仓库，再按 repo 定向检索；报错原文在场直接 signature 查；信息模糊时先探路再一次问清版本与报错原文。触发关键词：vllm、vllm-ascend、ascend、Mooncake、MemCache、CANN、torch_npu、GLM、DeepSeek、报错、错误、异常、崩溃、挂死、卡死、超时、OOM、CUDA、ACL、kernel、算子、通信、日志、修复版本、如何解决、HCCL、hixl、npu-smi、hccn_tool、NPU、CANN、Atlas、昇腾、网卡、RDMA、HCCS、链路、带宽、固件、温度、功率、拓扑、vNPU、芯片、命令参考、查询命令、硬件故障、文档、知识库。
 whenToUse: 用户提出 vLLM / vllm-ascend 部署或使用中的故障问题、粘贴报错或日志、询问历史 issue/PR 与修复版本时使用；涉及昇腾硬件（NPU 卡/网卡/链路/固件/温度等）状态查询或故障排查、想确认知识库是否存在某主题文档（如 HCCL 命令参考/排查指南）时使用——即使没有明确报错也可使用本 skill 做文档能力发现（tags/context）；纯代码开发或知识库维护场景不使用。
 allowed-tools:
   - Bash    # 仅用于运行本 skill 目录下的 client.py 只读查询（不允许 Read/Grep/Glob 等文件系统工具）
@@ -40,7 +40,8 @@ python client.py search "Atlas 300I Duo 卡片温度过高告警如何处理"  #
 | 现场要素 | 用途 | 处理 |
 |---|---|---|
 | 报错/日志原文 | `signature` 精确锚点 + 版本提取 | **在场即免问，直接查** |
-| 部署版本 | `search --version` 过滤 | 消息中提取 > 探路后询问 |
+| 部署版本 | `search --version` / 版本矩阵 | 消息中提取 > 探路后询问 |
+| 问题所属项目/仓库 | `search --repo` 定向 | 先用版本矩阵看依赖，再决定 repo；不确定时问用户或先查 vllm-ascend |
 | 硬件/拓扑 | 检索词与结果筛选 | 顺带问，不单独追问 |
 | 复现时机 | 检索词限定 | 可推断则不阻塞 |
 
@@ -51,6 +52,13 @@ python client.py search "Atlas 300I Duo 卡片温度过高告警如何处理"  #
   从原文提取的版本号（报错日志常带 `vllm-ascend 0.19.1` 字样）用于后续
   `search`/`code`/`diff` 定向与答复版本对照
 - **版本 + 现象都在** → 定向 `search --version`，不问
+- **先查版本矩阵**：用户给了版本（如 vllm-ascend:0.23.0）时，先 `version` / `companion`
+  （或 `matrix`）确认该版本配套的 vllm / CANN / Mooncake / MemCache / torch_npu 版本与
+  相关仓库；再按 `--repo` 定向检索，避免无关仓库内容污染上下文。
+- **repo 默认不是全量**：`search`/`signature`/`title` 不传 `--repo` 时只查服务端配置的
+  默认仓（当前为 `vllm-ascend`）；查其他项目要显式 `--repo mooncake`、`--repo vllm`、
+  `--repo memcache`、`--repo Ascend/pytorch`、`--repo cann/hccl` 等；多仓用逗号：
+  `--repo vllm-ascend,mooncake`。`all` 需服务端显式允许，默认不支持。
 - **只有模糊现象**（"挂死了怎么办"）→ **探路 → 问 → 定向**：
   1. 泛 `search` 探路一次（现象关键词，不带版本过滤，小 limit）——摸清相关主题分布；
   2. **带探路线索一次性问 2-3 个关键问题**（"此现象相关资料集中在 A/B 主题，
@@ -77,6 +85,9 @@ python client.py search "Atlas 300I Duo 卡片温度过高告警如何处理"  #
 ```bash
 python client.py search "vllm-ascend:0.18.0 GLM5.1 PD分离P节点挂死"
 python client.py search "CUDA illegal memory access" --version 0.26.0 --top 5
+# 多仓/指定仓库（逗号分隔；省略 = 默认仓 vllm-ascend，不会全仓检索）
+python client.py search "vllm-ascend:0.18.0 GLM5.1 PD分离P节点挂死" --repo vllm-ascend,mooncake
+python client.py search "RDMA transfer timeout" --repo mooncake
 # 按文档标签过滤（可多次，全部包含才保留；配合能力发现用：先 tags list / context 看有哪些标签）
 python client.py search "HCCL 超时" --tag 命令参考
 python client.py search "查询NPU" --tag npu-smi --tag 命令参考
@@ -104,12 +115,15 @@ python client.py reference "超时参数" --kind doc_excel             # 来源�
 ```bash
 python client.py signature "halMemCreate failed drvRetCode=6, kernel_name=DispatchFFNCombine, errorStr: timeout or trap error"
 python client.py signature "RuntimeError: aclnnMoeDistributeDispatchV4 failed, error code is 561000"
+# 报错来自其他项目时显式指定仓库；省略 = 默认仓 vllm-ascend
+python client.py signature "halMemCreate failed drvRetCode=6, kernel_name=DispatchFFNCombine, errorStr: timeout or trap error" --repo mooncake
 ```
 
 ### 3) 标题精确检索 `title` —— 已知现象找 issue 的最快路径
 
 ```bash
 python client.py title "vector core" --component vllm-ascend
+python client.py title "HCCL 超时" --repo cann/hccl
 ```
 
 业务文档（PDF/MD）的主题词常在**文件名**里（其 title 只含首页首行，如手册
@@ -122,6 +136,8 @@ python client.py title "vector core" --component vllm-ascend
 python client.py version 0.18.0            # → release（正式版）
 python client.py version v0.23.0rc1        # → rc（预发布）
 python client.py version 0.26.0 --repo vllm
+python client.py version 0.3.14.post1 --repo mooncake
+python client.py version 1.3.1 --repo memcache
 ```
 
 ### 5) 版本化代码仓检索 `code` —— 按部署版本定位源码

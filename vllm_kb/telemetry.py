@@ -42,6 +42,7 @@ _SESSION_FALLBACK_WINDOW = 1800  # 30min
 _PROBE_EXEMPLARS = {
     # search 示例
     "vllmascend0180glm51pd分离p节点挂死", "cudaillegalmemoryaccess", "hccl超时", "查询npu",
+    "rdmatransfertimeout",
     # signature 示例（整段报错原文；下划线是 word 字符，正规化保留）
     "halmemcreatefaileddrvretcode6kernel_namedispatchffncombineerrorstrtimeoutortraperror",
     "runtimeerroraclnnmoedistributedispatchv4failederrorcodeis561000",
