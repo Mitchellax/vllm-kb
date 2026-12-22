@@ -223,9 +223,10 @@ def reliability_score(
         base = table.get("wiki", 0.7)
     elif source_type == "discussion":
         base = table.get("discussion", 0.5)
-    elif source_type in ("github_issue", "github_pr"):
+    elif source_type in ("github_issue", "github_pr", "gitcode_issue", "gitcode_pr"):
         # Phase 0 近似：closed 且有结论时间 -> 0.6；Phase 2 接入图后，
         # 检测到"已修复(有合并 PR)"时用 merged_fix=0.9 覆盖。
+        # GitCode issue/PR（gitcode_issue / gitcode_pr）与 GitHub 同类同规则。
         if status == "merged":
             base = table.get("merged_fix", 0.9)
         elif status == "closed" and resolved_at:

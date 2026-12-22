@@ -1,4 +1,4 @@
-"""数据源抽象层：所有来源（github / markdown / pdf / word / excel / html / image）实现统一接口。
+"""数据源抽象层：所有来源（github / gitcode / markdown / pdf / word / excel / html / image）实现统一接口。
 
 接口约定（新来源只需实现这两个方法 + 注册 type）：
     pull() -> int                     把原始数据拉取/导入到 raw_dir（幂等、可续传），返回新增条数
@@ -9,7 +9,7 @@
     - 二进制/文本资产（PDF/Markdown/图片原件）统一存 data/assets/{sub}/（不可变，sha256 记录）；
     - 解析产物（Markdown 正文、结构化表格 JSON、OCR 结果）存 data/parsed/{sub}/（可重跑）；
     - canonical 统一单文件（storage.canonical_file），不按来源拆分；
-    - doc 的唯一标识（source_id）由来源自己保证跨来源不冲突（github 源用 repo 命名空间）。
+    - doc 的唯一标识（source_id）由来源自己保证跨来源不冲突（github/gitcode 源用 repo 命名空间）。
 
 新增来源类型：继承 BaseSource + 注册到 _REGISTRY，即可接入全链路
 （canonical 合并 -> 分块 -> 嵌入 -> 图/向量 -> 置信度 -> 检索），无需改动其他模块。
@@ -26,7 +26,7 @@
     base.py        BaseSource 抽象基类
     common.py      跨来源共享件（资产缓存/复制、发现装配、标题策略、提取 schema 位）
     file_base.py   FileSource 文件型中间层
-    github.py / markdown.py / pdf.py / excel.py / word.py / html.py / image.py  各适配器
+    github.py / gitcode.py / markdown.py / pdf.py / excel.py / word.py / html.py / image.py  各适配器
     word_parser.py Word OOXML 纯函数解析器
 """
 from __future__ import annotations
@@ -62,6 +62,7 @@ from .common import (  # noqa: F401
 from .base import BaseSource  # noqa: F401
 from .file_base import FileSource  # noqa: F401
 from .github import GithubSource  # noqa: F401
+from .gitcode import GitcodeSource  # noqa: F401
 from .markdown import MarkdownSource  # noqa: F401
 from .pdf import PdfSource  # noqa: F401
 from .excel import ExcelSource  # noqa: F401
@@ -91,6 +92,7 @@ from .word_parser import (  # noqa: F401
 # ---- 注册表工厂 ----
 _REGISTRY: dict[str, type[BaseSource]] = {
     "github": GithubSource,
+    "gitcode": GitcodeSource,
     "markdown": MarkdownSource,
     "pdf": PdfSource,
     "image": ImageSource,

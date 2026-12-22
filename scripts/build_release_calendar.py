@@ -1,4 +1,4 @@
-"""生成版本日历：GitHub Releases API -> data/compatibility/release_calendar.json。
+"""生成版本日历：GitHub Releases API / GitCode Tags API -> data/compatibility/release_calendar.json。
 
 版本日历内容：
     {
@@ -20,10 +20,17 @@
 用法：
     python scripts/build_release_calendar.py                     # 默认 vllm-ascend（config.code.repo）
     python scripts/build_release_calendar.py --repo vllm-project/vllm
+    python scripts/build_release_calendar.py --source memcache   # 指定 config 来源（GitCode 走 /tags）
+    python scripts/build_release_calendar.py --repo Ascend/memcache  # 自动识别 config 中的 gitcode 源
     python scripts/build_release_calendar.py --all-repos
     python scripts/build_release_calendar.py --insecure          # 真实业务环境：跳过 SSL 证书校验
     python scripts/build_release_calendar.py --github-base http://mirror/api/v3
         # GitHub API 镜像（http/https 均可）；亦可用环境变量 VLLM_KB_GITHUB_BASE / VLLM_KB_INSECURE
+
+GitCode 支持（2026-12 多项目扩展）：GitCode v5 无 Releases 列表接口，日历用
+`GET /repos/{repo}/tags` 的 `commit.date`（tag 发布日/commit 日）生成；`--source` 或
+按 repo 自动识别 config 中的 gitcode 源；`--all-repos` 覆盖 github + gitcode 源。
+失败（网络/限流/非列表响应）保留旧日历不覆盖（CalendarFetchError/CalendarWriteRefused）。
 """
 import argparse
 import json
@@ -34,8 +41,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from vllm_kb.config import AppConfig  # noqa: E402
+from vllm_kb.gitcode_pull import (  # noqa: E402
+    DEFAULT_GITCODE_API_BASE,
+    gitcode_api_base,
+)
 
 _UA = {"User-Agent": "vllm-kb"}
+DEFAULT_GITCODE_BASE = DEFAULT_GITCODE_API_BASE
 
 
 class CalendarFetchError(RuntimeError):
@@ -69,6 +81,210 @@ def _github_token(cfg: AppConfig) -> str:
         if sc.type == "github":
             return os.environ.get(sc.get("token_env", "GITHUB_TOKEN"), "") or ""
     return os.environ.get("GITHUB_TOKEN", "")
+
+
+def _source_by_id(cfg: AppConfig, source_id: str):
+    for sc in cfg.effective_sources():
+        if sc.id == source_id:
+            return sc
+    return None
+
+
+def _source_for_repo(cfg: AppConfig, repo: str, host: str | None = None):
+    """按 repo 找 config 中的来源（github/gitcode；先精确、再大小写不敏感）。"""
+    sources = [
+        sc for sc in cfg.effective_sources()
+        if sc.type in ("github", "gitcode") and sc.get("repo")
+        and (host is None or sc.type == host)
+    ]
+    for sc in sources:
+        if sc.get("repo") == repo:
+            return sc
+    low = str(repo or "").lower()
+    for sc in sources:
+        if str(sc.get("repo", "")).lower() == low:
+            return sc
+    return None
+
+
+def _host_from_code_repos(cfg: AppConfig, repo: str) -> str:
+    """repo 在 config.code.repos 中声明的 host（github|gitcode）；无则空串。"""
+    low = str(repo or "").lower()
+    for cr in getattr(cfg.code, "repos", []) or []:
+        if cr.repo and str(cr.repo).lower() == low and cr.host in ("github", "gitcode"):
+            return cr.host
+    return ""
+
+
+def _all_repos(cfg: AppConfig) -> list[tuple[str, str, str | None]]:
+    """--all-repos：config 中全部 github + gitcode 源（含 code.repos 声明的多仓）。
+
+    无任何 github/gitcode 源时回退旧默认两仓（保持旧 --all-repos 行为）。
+    返回 [(repo, host, source_id)]，按配置顺序去重。
+    """
+    jobs: list[tuple[str, str, str | None]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(repo, host, sid=None):
+        repo = str(repo or "")
+        if not repo or host not in ("github", "gitcode"):
+            return
+        key = (repo, host)
+        if key in seen:
+            return
+        seen.add(key)
+        jobs.append((repo, host, sid))
+
+    for sc in cfg.effective_sources():
+        if sc.type in ("github", "gitcode"):
+            add(sc.get("repo"), sc.type, sc.id)
+    for cr in getattr(cfg.code, "repos", []) or []:
+        if cr.repo and cr.host in ("github", "gitcode"):
+            add(cr.repo, cr.host, None)
+    if not jobs:
+        add("vllm-project/vllm-ascend", "github")
+        add("vllm-project/vllm", "github")
+    return jobs
+
+
+def plan_jobs(cfg: AppConfig, repo: str | None = None, source: str | None = None,
+              all_repos: bool = False) -> list[tuple[str, str, str | None]]:
+    """计算本次日历任务 [(repo, host, source_id)]。
+
+    - all_repos=True：覆盖 config 中全部 github + gitcode 源；
+    - source 指定：按来源 id 取其 type/repo（--repo 可覆盖 repo）；
+    - 否则按 repo（缺省 config.code.repo）自动识别 config 来源 / code.repos 的 host，
+      识别不到时按 GitHub 处理（保持旧行为）。
+    """
+    if all_repos:
+        return _all_repos(cfg)
+    if source:
+        sc = _source_by_id(cfg, source)
+        if sc is None:
+            raise ValueError(f"未找到来源 id={source}")
+        if sc.type not in ("github", "gitcode"):
+            raise ValueError(f"来源 {source} 类型为 {sc.type}（仅支持 github/gitcode）")
+        target = repo or sc.get("repo") or ""
+        if not target:
+            raise ValueError(f"来源 {source} 未配置 repo")
+        return [(target, sc.type, sc.id)]
+    target = repo or cfg.code.repo
+    sc = _source_for_repo(cfg, target)
+    if sc is not None:
+        return [(target, sc.type, sc.id)]
+    host = _host_from_code_repos(cfg, target)
+    if not host:
+        # config 未声明时的兜底：Ascend/、cann/ 是 GitCode 组织（design §1.1），
+        # 其余按 GitHub 处理（保持旧行为）。
+        low = str(target or "").lower()
+        host = "gitcode" if low.startswith(("ascend/", "cann/")) else "github"
+    return [(target, host, None)]
+
+
+def _gitcode_token(cfg: AppConfig, repo: str | None = None,
+                   source_id: str | None = None) -> str:
+    """GitCode PAT：匹配 gitcode 来源的 token / token_env（默认 GITCODE_TOKEN）。
+
+    与 GitHub 不同：GitCode 匿名可读但共享限流极易 429（400/分、4000/时），默认建议
+    配 PAT。匹配不到来源时回退环境变量 GITCODE_TOKEN。
+    """
+    import os
+
+    matched = []
+    for sc in cfg.effective_sources():
+        if sc.type != "gitcode":
+            continue
+        if source_id and sc.id == source_id:
+            matched.insert(0, sc)
+        elif repo and str(sc.get("repo", "")).lower() == str(repo).lower():
+            matched.append(sc)
+    for sc in matched:
+        token_env = sc.get("token_env") or "GITCODE_TOKEN"
+        tok = sc.get("token") or os.environ.get(token_env, "")
+        if tok:
+            return str(tok)
+    return os.environ.get("GITCODE_TOKEN", "")
+
+
+def _gitcode_base_for(cfg: AppConfig, repo: str | None = None,
+                      source_id: str | None = None,
+                      cli_base: str | None = None) -> str:
+    """GitCode API 前缀：--gitcode-base > 来源 api_base > VLLM_KB_GITCODE_BASE > 默认。"""
+    if cli_base:
+        return cli_base.rstrip("/")
+    sc = _source_by_id(cfg, source_id) if source_id else None
+    if sc is not None and sc.type != "gitcode":
+        sc = None
+    if sc is None and repo:
+        sc = _source_for_repo(cfg, repo, host="gitcode")
+    if sc is not None and sc.get("api_base"):
+        return str(sc.get("api_base")).rstrip("/")
+    return gitcode_api_base(None)
+
+
+def fetch_tags(repo: str, insecure: bool = False, base: str = DEFAULT_GITCODE_BASE,
+               token: str = "", gbase: str | None = None) -> list[dict]:
+    """GitCode Tags API 全量拉取（分页）。返回 [{tag, date, prerelease}...] 按日期降序。
+
+    用 `/repos/{repo}/tags` 的 `commit.date` 作为版本日期（GitCode 无 v5 Releases
+    列表）。与 fetch_releases 同一契约：**任何一页失败都抛 CalendarFetchError**
+    （不返回残缺列表），旧日历必须保留；非 200/非列表响应（限流错误体/网关页）同样
+    算失败，不把错误 dict 当正常批次。
+    """
+    from vllm_kb.net import get_session, parse_json
+
+    if gbase:  # 与 fetch_releases 的 gbase 参数名对齐（可选别名）
+        base = gbase
+
+    headers = dict(_UA)
+    headers["Accept"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    s = get_session(insecure)
+    releases: list[dict] = []
+    page = 1
+    while True:
+        url = f"{base.rstrip('/')}/repos/{repo}/tags?per_page=100&page={page}"
+        try:
+            r = s.get(url, timeout=30, headers=headers)
+            if r.status_code != 200:
+                snippet = (r.text or "").strip().replace("\n", " ")[:160]
+                raise RuntimeError(f"HTTP {r.status_code}: {snippet or '<空响应体>'}")
+            body = parse_json(r, f"{repo} tags page {page}")
+            if isinstance(body, dict):
+                for key in ("items", "tags", "data"):
+                    if isinstance(body.get(key), list):
+                        body = body[key]
+                        break
+            if not isinstance(body, list) or any(not isinstance(x, dict) for x in body):
+                raise RuntimeError(f"响应不是 tag 列表（限流/错误体?）：{str(body)[:160]}")
+            if not body:
+                break
+            for tag in body:
+                name = tag.get("name") or tag.get("tag_name")
+                commit = tag.get("commit") or {}
+                date = (commit.get("date") if isinstance(commit, dict) else None) \
+                    or tag.get("date") or tag.get("created_at")
+                if name and date:
+                    name = str(name)
+                    releases.append({
+                        "tag": name,
+                        "date": str(date),
+                        # GitCode tags 无 prerelease 标志：按版本形态推断（与 classify 一致）
+                        "prerelease": classify_version(name) != "release",
+                    })
+            if len(body) < 100:
+                break
+            page += 1
+        except Exception as e:
+            print(f"[warn] {repo} tags 拉取失败（page {page}）: {e}")
+            raise CalendarFetchError(repo, page, e, releases) from e
+    releases.sort(key=lambda r: r["date"], reverse=True)
+    return releases
+
+
+# 别名（与 fetch_releases 命名风格对齐；测试/调用方两种叫法均可）
+fetch_gitcode_tags = fetch_tags
 
 
 def fetch_releases(repo: str, insecure: bool = False, gbase: str = "https://api.github.com",
@@ -144,8 +360,15 @@ def classify_version(tag: str) -> str:
 
 
 def build_calendar(repo: str, insecure: bool = False, gbase: str = "https://api.github.com",
-                   token: str = "") -> dict:
-    releases = fetch_releases(repo, insecure=insecure, gbase=gbase, token=token)
+                   token: str = "", host: str = "github",
+                   gitcode_base: str = DEFAULT_GITCODE_BASE,
+                   gitcode_token: str = "") -> dict:
+    """生成单仓日历。host="gitcode" 时走 /tags（commit.date）；否则 GitHub Releases。"""
+    if host == "gitcode":
+        releases = fetch_tags(repo, insecure=insecure, base=gitcode_base,
+                              token=gitcode_token)
+    else:
+        releases = fetch_releases(repo, insecure=insecure, gbase=gbase, token=token)
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "repo": repo,
@@ -154,6 +377,14 @@ def build_calendar(repo: str, insecure: bool = False, gbase: str = "https://api.
             for r in releases
         ],
     }
+
+
+def build_calendar_gitcode(repo: str, insecure: bool = False,
+                           base: str = DEFAULT_GITCODE_BASE, token: str = "",
+                           gbase: str | None = None) -> dict:
+    """GitCode 单仓日历（/tags 的 commit.date）；等价 build_calendar(..., host="gitcode")。"""
+    return build_calendar(repo, insecure=insecure, host="gitcode",
+                          gitcode_base=gbase or base, gitcode_token=token)
 
 
 def calendar_output_path(cfg: AppConfig, calendar: dict, path: Path | None = None) -> Path:
@@ -204,10 +435,17 @@ def write_calendar(cfg: AppConfig, calendar: dict, path: Path | None = None,
 def main() -> None:
     from vllm_kb.net import add_insecure_args, github_api_base, insecure_from_env
 
-    ap = argparse.ArgumentParser(description="生成版本日历（GitHub Releases API）")
-    ap.add_argument("--repo", default=None, help="仓库（默认 config.code.repo）")
-    ap.add_argument("--all-repos", action="store_true", help="vllm-ascend + vllm 两个仓库")
+    ap = argparse.ArgumentParser(description="生成版本日历（GitHub Releases / GitCode Tags）")
+    ap.add_argument("--repo", default=None,
+                    help="仓库（默认 config.code.repo；GitCode 仓库自动按 /tags 生成）")
+    ap.add_argument("--source", default=None,
+                    help="数据源 id（github/gitcode）；省略时按仓库自动识别 config 来源")
+    ap.add_argument("--all-repos", action="store_true",
+                    help="config 中全部 github + gitcode 源（无则回退 vllm-ascend + vllm）")
     ap.add_argument("--config", default=None)
+    ap.add_argument("--gitcode-base", default=None,
+                    help=f"GitCode API 镜像前缀（默认 {DEFAULT_GITCODE_BASE}；"
+                         f"亦可用环境变量 VLLM_KB_GITCODE_BASE）")
     add_insecure_args(ap)
     args = ap.parse_args()
 
@@ -219,20 +457,33 @@ def main() -> None:
         print(f"[calendar] GitHub API 镜像 {gbase}")
 
     cfg = AppConfig.load(args.config)
-    repos = []
-    if args.all_repos:
-        repos = ["vllm-project/vllm-ascend", "vllm-project/vllm"]
-    else:
-        repos = [args.repo or cfg.code.repo]
+    try:
+        jobs = plan_jobs(cfg, repo=args.repo, source=args.source,
+                         all_repos=args.all_repos)
+    except ValueError as e:
+        print(f"[calendar] {e}", file=sys.stderr)
+        sys.exit(2)
 
     failed: list[str] = []
     token = _github_token(cfg)
-    if token:
+    if any(host == "github" for _, host, _ in jobs) and token:
         print("[calendar] 已附加 GitHub token（限流 5000/h）")
-    for repo in repos:
-        print(f"[calendar] 拉取 {repo} releases ...", flush=True)
+    for repo, host, sid in jobs:
         try:
-            cal = build_calendar(repo, insecure=insecure, gbase=gbase, token=token)
+            if host == "gitcode":
+                base = _gitcode_base_for(cfg, repo, sid, args.gitcode_base)
+                gtoken = _gitcode_token(cfg, repo, sid)
+                print(f"[calendar] 拉取 {repo} tags（GitCode：{base}）...", flush=True)
+                if gtoken:
+                    print("[calendar] 已附加 GitCode token（限流 400/分、4000/时）")
+                else:
+                    print("[warn] [calendar] 未配置 GitCode token（GITCODE_TOKEN）；"
+                          "匿名共享限流易 429", flush=True)
+                cal = build_calendar(repo, insecure=insecure, host="gitcode",
+                                     gitcode_base=base, gitcode_token=gtoken)
+            else:
+                print(f"[calendar] 拉取 {repo} releases ...", flush=True)
+                cal = build_calendar(repo, insecure=insecure, gbase=gbase, token=token)
         except CalendarFetchError as e:
             print(f"[warn] {repo}: {e}；**保留上一版日历不覆盖**", flush=True)
             failed.append(repo)
@@ -253,8 +504,9 @@ def main() -> None:
             for r in cal["releases"][:5]:
                 print(f"  {r['tag']:14s} {r['date'][:10]}  {r['kind']}")
     if failed:
-        print(f"[calendar] 失败 {len(failed)}/{len(repos)}：{', '.join(failed)}"
-              f"（旧日历已保留；检查代理/证书，必要时 --insecure 或 VLLM_KB_GITHUB_BASE）")
+        print(f"[calendar] 失败 {len(failed)}/{len(jobs)}：{', '.join(failed)}"
+              f"（旧日历已保留；检查代理/证书，必要时 --insecure 或 "
+              f"VLLM_KB_GITHUB_BASE / VLLM_KB_GITCODE_BASE）")
         sys.exit(1)
 
 

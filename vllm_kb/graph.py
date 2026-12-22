@@ -102,12 +102,15 @@ _REPO = "repo"
 _NUMBER = "number"
 
 
-def _doc_id(repo: str, kind: str, number: int) -> str:
-    """按 github_pull.source_id 的命名空间规则构造端点 id：
-    repo 的 '/' 替换为 '-'（github:vllm-project-vllm:issue:50237）。
-    extra.repo 存的是带 '/' 的原名，必须 slug 化才能与 source_id 匹配。
+def _doc_id(repo: str, kind: str, number: int, host: str = "github") -> str:
+    """按 *_pull.source_id 的命名空间规则构造端点 id：
+    `{host}:{repo slug}:{kind}:{number}`（github:vllm-project-vllm:issue:50237、
+    gitcode:Ascend-memcache:issue:12）。
+
+    extra.repo 存的是带 '/' 的原名，必须 slug 化才能与 source_id 匹配；host 缺省
+    github（保持旧调用/旧数据行为），GitCode 来源传 host="gitcode"。
     """
-    return f"github:{repo.replace('/', '-')}:{kind}:{number}"
+    return f"{host or 'github'}:{repo.replace('/', '-')}:{kind}:{number}"
 
 
 # 表格/正文中的 ACL 错误码（与 error_parse._ACL_CODE_RE 同源）
@@ -360,7 +363,10 @@ class GraphBuilder:
             return
         extra = doc.get("extra") or {}
         repo = extra.get("repo") or doc.get("component", "")
-        number = extra.get("github_number") or 0
+        number = extra.get("github_number") or extra.get("gitcode_number") or 0
+        # 当前文档的 host：source_id 前缀（github:... / gitcode:...）——同仓引用/无 host
+        # 的 crossrefs 按它解析；非 github/gitcode 文档不会走到 _doc_id。
+        host = sid.split(":", 1)[0] if ":" in sid else "github"
         title = (doc.get("title") or "").replace("\n", " ").replace("\r", " ")
         url = doc.get("url", "")
         status = doc.get("status", "")
@@ -385,7 +391,7 @@ class GraphBuilder:
             tag_vals.setdefault(t, registry.tier(t) if registry else "domain")
             tagged_edges.add((sid, t))
 
-        if st == "github_issue":
+        if st in ("github_issue", "gitcode_issue"):
             issue_rows[sid] = {
                 "id": sid, "repo": repo, "number": number, "title": title,
                 "status": status, "created_at": doc.get("created_at") or "",
@@ -393,9 +399,9 @@ class GraphBuilder:
             }
             # 反向引用：PR(repo:n) -> 本 issue
             for trepo, n in ex.fixed_by:
-                fixes_edges.add((_doc_id(trepo, "pr", n), sid))
-            self._add_ref_edges(ex, sid, ref_edges)
-        elif st == "github_pr":
+                fixes_edges.add((_doc_id(trepo, "pr", n, host=host), sid))
+            self._add_ref_edges(ex, sid, ref_edges, host=host)
+        elif st in ("github_pr", "gitcode_pr"):
             merged_at = extra.get("merged_at") or ""
             pr_rows[sid] = {
                 "id": sid, "repo": repo, "number": number, "title": title,
@@ -403,8 +409,8 @@ class GraphBuilder:
             }
             # 正向引用：本 PR -> Issue(repo:n)
             for trepo, n in ex.fixes:
-                fixes_edges.add((sid, _doc_id(trepo, "issue", n)))
-            self._add_ref_edges(ex, sid, ref_edges)
+                fixes_edges.add((sid, _doc_id(trepo, "issue", n, host=host)))
+            self._add_ref_edges(ex, sid, ref_edges, host=host)
             # MERGED_IN
             if merged_at and repo in calendars:
                 tag = map_merged_to_release(merged_at, calendars[repo])
@@ -417,7 +423,7 @@ class GraphBuilder:
                     })
                     merged_edges.add((sid, rel_id))
         else:
-            # 通用文档节点（doc_pdf / doc_markdown / 其他非 github 来源）
+            # 通用文档节点（doc_pdf / doc_markdown / 其他非 issue/PR 来源）
             doc_rows[sid] = {"id": sid, "source_type": st, "title": title}
             # 文档表格 → ErrorCode 的 DOCUMENTS 边（接口指南错误码表）
             if parsed_root is not None:
@@ -441,7 +447,7 @@ class GraphBuilder:
                 mention_edges.add((sid, kind, v))
 
         # Doc 实体集（互证 Evidence：共享 ≥2 实体的文档互为证据；仅业务文档参与）
-        if st not in ("github_issue", "github_pr"):
+        if st not in ("github_issue", "github_pr", "gitcode_issue", "gitcode_pr"):
             ents: set[str] = set()
             for kind, vals in (ex.mentions or {}).items():
                 ents.update(vals)
@@ -451,17 +457,20 @@ class GraphBuilder:
             ents.update(final_tags)
             doc_entities[sid] = ents
 
-    def _add_ref_edges(self, ex, sid: str, ref_edges: set) -> None:
-        """crossrefs → REFERENCES 边：FROM 引用方（timeline 的 source）TO 本文档。
+    def _add_ref_edges(self, ex, sid: str, ref_edges: set, host: str = "github") -> None:
+        """crossrefs → REFERENCES 边：FROM 引用方（timeline 的 source / gitcode links）TO 本文档。
 
         timeline 挂在被引用方（本文档），source 是引用方——方向即"谁提到了本 issue"。
+        crossref 自带 host 时按 host 解析（跨平台引用），否则沿用当前文档 host。
         """
         for c in ex.crossrefs or []:
             crepo = c.get("repo") or ""
             cnum = c.get("number") or 0
             if not crepo or not cnum:
                 continue
-            ref_edges.add((_doc_id(crepo, "pr" if c.get("is_pr") else "issue", int(cnum)), sid))
+            chost = c.get("host") or host
+            ref_edges.add((_doc_id(crepo, "pr" if c.get("is_pr") else "issue",
+                                   int(cnum), host=chost), sid))
 
     # ---------- CSV + COPY ----------
 

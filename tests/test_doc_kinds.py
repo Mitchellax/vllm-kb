@@ -12,10 +12,10 @@ from vllm_kb import sources as src
 
 class TestKindTable(unittest.TestCase):
     def test_all_sources_declare_a_kind(self):
-        """每个**文件型**来源类都必须挂上 kind（github/image 不是文件型，允许为空）。"""
+        """每个**文件型**来源类都必须挂上 kind（github/gitcode/image 不是文件型，允许为空）。"""
         for name, cls in src._REGISTRY.items():
             with self.subTest(source=name):
-                if name in ("github", "image"):
+                if name in ("github", "gitcode", "image"):
                     self.assertIsNone(cls.kind)
                     continue
                 self.assertIsNotNone(cls.kind, f"{name} 未声明 DocKind")
@@ -24,7 +24,8 @@ class TestKindTable(unittest.TestCase):
                 self.assertEqual(cls.type, name)
 
     def test_kind_source_type_matches_registry_keys(self):
-        self.assertEqual(set(dk.BY_SOURCE), set(src._REGISTRY) - {"github", "image"})
+        self.assertEqual(set(dk.BY_SOURCE),
+                         set(src._REGISTRY) - {"github", "gitcode", "image"})
 
     def test_no_duplicate_source_type_or_source(self):
         self.assertEqual(len(dk.BY_TYPE), len(dk.KINDS))

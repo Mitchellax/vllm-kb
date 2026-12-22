@@ -61,7 +61,7 @@ class GraphExtract:
     source_id: str = ""
     repo: str = ""
     number: int = 0
-    source_type: str = ""  # github_issue | github_pr | ...
+    source_type: str = ""  # github_issue | github_pr | gitcode_issue | gitcode_pr | ...
     fixes: list[tuple[str, int]] = field(default_factory=list)  # 正向：本 PR 修复的目标 (repo, number)
     fixed_by: list[tuple[str, int]] = field(default_factory=list)  # 反向：修复本文档的 PR (repo, number)
     mentions: dict[str, set[str]] = field(default_factory=dict)  # kind -> 实体值集合
@@ -97,6 +97,31 @@ def extract_fixed_by_refs(text: str, repo: str) -> list[tuple[str, int]]:
     for m in _REF_REVERSE_RE.finditer(text):
         out.add((repo, int(m.group(1))))
     return sorted(out)
+
+
+def _extra_ref_pairs(value) -> list[tuple[str, int]]:
+    """结构化关联（canonical extra['fixes'] / extra['fixed_by']）→ [(repo, number)]。
+
+    GitCode 采集的 links（issue→PR / PR→issue 关联）落在 extra 里，形状
+    [[repo, n], ...]（兼容 [{"repo": ..., "number": ...}]）。与正文正则抽取合并，
+    使没有 GitHub 式 timeline 的来源也能建 FIXES 边。
+    """
+    out: list[tuple[str, int]] = []
+    for pair in value or []:
+        repo = num = None
+        if isinstance(pair, dict):
+            repo, num = pair.get("repo"), pair.get("number")
+        elif isinstance(pair, (list, tuple)) and len(pair) >= 2:
+            repo, num = pair[0], pair[1]
+        if not repo or num is None:
+            continue
+        try:
+            n = int(num)
+        except (TypeError, ValueError):
+            continue
+        if n:
+            out.append((str(repo), n))
+    return out
 
 
 def map_merged_to_release(merged_at: str, releases: list[ReleaseInfo]) -> Optional[str]:
@@ -210,19 +235,23 @@ def extract_doc_relations(
 
     registry: TagRegistry（config.tags.registry）——提供时对标题做词典子串命中提取标签，
     供没有 canonical tags 的 github 源参考同一词典（"其他源建图时提取关键字同样需要参考"）。
-    extra: canonical extra——提供时提取 crossrefs（github_pull timeline 采集的交叉引用）。
+    extra: canonical extra——提供时提取 crossrefs（github_pull timeline / gitcode links
+    采集的交叉引用）与结构化 fixes/fixed_by（gitcode issue↔PR 关联，与正文抽取合并）。
     """
     from .tagging import extract_tags
 
     ex = GraphExtract(source_id=source_id, repo=repo, number=number, source_type=source_type)
-    ex.crossrefs = list((extra or {}).get("crossrefs") or [])
+    extra = extra or {}
+    ex.crossrefs = list(extra.get("crossrefs") or [])
     # 标题标签（词典命中；source 侧已提取 canonical tags 的文档由建图时并集合并）
     if registry is not None and title:
         matched, _ = extract_tags("", [title], registry=registry)
         ex.tags = [t.name for t in matched]
+    fixes: set[tuple[str, int]] = set()
+    fixed_by: set[tuple[str, int]] = set()
     if body:
-        ex.fixes = extract_fix_refs(body, repo)
-        ex.fixed_by = extract_fixed_by_refs(body, repo)
+        fixes.update(extract_fix_refs(body, repo))
+        fixed_by.update(extract_fixed_by_refs(body, repo))
         ex.mentions = signature_mentions(body, symbol_table=symbol_table, signal_words=signal_words)
         # 正文显式组件版本（"vllm 0.18.0" / "CANN 8.5.1"）→ version 实体
         try:
@@ -233,6 +262,11 @@ def extract_doc_relations(
                     ex.mentions.setdefault("version", set()).add(_clean_entity(ver))
         except Exception:
             pass
+    # 结构化关联（gitcode links）与正文抽取合并：显式关联优先于正文推断，去重排序
+    fixes.update(_extra_ref_pairs(extra.get("fixes")))
+    fixed_by.update(_extra_ref_pairs(extra.get("fixed_by")))
+    ex.fixes = sorted(fixes)
+    ex.fixed_by = sorted(fixed_by)
     # version_span 区间端点 → version 实体（该 doc 适用的版本）
     for v in (version_span_min, version_span_max):
         if v:
