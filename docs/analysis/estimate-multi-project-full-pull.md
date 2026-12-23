@@ -127,3 +127,27 @@ kb.sqlite3 1,248MB（17KB/篇）、graph 76MB。
 3. **代码缓存可先跑**（不依赖 GitCode API）：先 `--list` 核对，再分批 `--repo-id`；
    预计 ~31GB，磁盘足够；`cann/asc-devkit`、`ops-nn`、`ge`、`runtime` 占大头。
 4. 若必须“一次全量 + 评论 + 关联”，需接受数天 API 时间或另找更高配额/内部镜像。
+
+## 5. 实跑结果（2026-12-23 代码缓存已完成）
+
+`build_repo_snapshots.py` 全量 17 个 profile 已跑完（exit 0，`errors=[]`），
+**实际代码缓存比预估小**：
+
+| 项 | 实际 |
+|---|---:|
+| `data/code/repos/`（15 个新仓） | **16.75 GB** |
+| `data/code/vllm/`（vllm，含新增 13 版 + main） | 4.79 GB |
+| `data/code/` 根（vllm-ascend zips/snapshots/index） | ~2.16 GB |
+| forks + images（既有） | 1.25 GB |
+| **代码缓存合计** | **~24.9 GB**（原 5.1GB，新增 ~19.8GB） |
+| D 盘 Used / Free（代码缓存 + build_kb 增量后） | 37.3 GB / 686 GB |
+
+新仓明细（MB）：Ascend/pytorch 1895.9、cann/asc-devkit 1343.6、cann/asc-tools 58.1、
+cann/ge 2089.2、cann/hccl 199.5、cann/hixl 98.3、cann/oam-tools 890.5、cann/opbase
+163.6、cann/ops-nn 2681.4、cann/ops-transformer 2558.2、cann/runtime 2070.4、
+cann/shmem 497.0、memcache 73.7、memfabric 192.9、mooncake 1934.7。
+
+> 实跑中确认：GitCode git 克隆匿名可用（不占 API 配额）；Windows 需
+> `core.longpaths=true`，LFS 需 `GIT_LFS_SKIP_SMUDGE=1`（已入脚本）。
+> GitCode 源仍缺有效 PAT（用户给的 `ag-…` 令牌实测 401），故 GitCode issue/PR
+> 全量拉取尚未开始；`build_kb.py` 正在跑 vllm-ascend 增量 + Mooncake 全量。
