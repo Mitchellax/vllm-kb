@@ -151,3 +151,20 @@ cann/shmem 497.0、memcache 73.7、memfabric 192.9、mooncake 1934.7。
 > `core.longpaths=true`，LFS 需 `GIT_LFS_SKIP_SMUDGE=1`（已入脚本）。
 > GitCode 源仍缺有效 PAT（用户给的 `ag-…` 令牌实测 401），故 GitCode issue/PR
 > 全量拉取尚未开始；`build_kb.py` 正在跑 vllm-ascend 增量 + Mooncake 全量。
+
+## 6. 实跑结果（build_kb，2026-12-24 03:59 结束）
+
+`build_kb.py`（GitHub 部分）exit 1，**拉取成功、入库被 embedding 401 阻断**：
+
+- vllm-ascend：拉取新增 4,139 条；raw 重生成 canonical 27,879 条；
+- vllm：拉取新增 7,416 条；canonical 76,247 条；
+- Mooncake：全量拉取 6,809 条（issues+PRs；PR 5,127 全部收到）；canonical 6,809 条；
+- canonical 累计 **110,944 条**（原 73,631；新增/更新已落盘，raw 也保留）；
+- 入库在第一个来源预扫描后报 `EmbeddingError: embedding API 401 ... Token is invalid`
+  （当前 `embedding.base_url=https://api.siliconflow.cn/v1`、`model=BAAI/bge-m3`，
+  `EMBEDDING_API_KEY` 失效）→ **现有 kb.sqlite3 仍是 73,631 篇，新数据尚未入库**；
+- 修复 embedding key 后可直接 `python scripts/build_kb.py --skip-pull` 续跑入库
+  （无需重拉；待嵌入：vllm-ascend 14,185 + vllm 24,328 + mooncake 6,809，共 45,322 篇）。
+- 磁盘：D 盘 Used 43.9GB / Free 679.3GB（代码缓存 ~24.9GB + raw/canonical 增量 + 既有数据）。
+
+GitCode 源仍缺有效 PAT；embedding 与 PAT 是两个当前阻塞项。
