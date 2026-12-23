@@ -162,7 +162,7 @@
     "graph_path": "data/graph",
     "review_path": "data/review.sqlite3"
   },
-  "_comment_code": "版本化代码仓（code 检索的数据源）。repo/versions/download_workers 为旧单仓字段（兼容保留）。repos 为多仓 profile（scripts/build_repo_snapshots.py）：id=检索/API 的 repo 名；host=github|gitcode；min_version=最早版本（可配置，不用最近 N；vllm-ascend 含 rc，其余只 release）；include_rc=true 看护 rc；main_ref 空=自动探测默认分支，每仓常驻 main 快照；每次检索返回 tag 发布日/commit 日期。CANN 固定仓见 docs/analysis/design-multi-project.md；Ascend/pytorch 的 tag 形如 v26.x-pytorch2.9.0，min_version 需按 torch_npu 版本对应关系配置（示例留空=按需启用）。",
+  "_comment_code": "版本化代码仓（code 检索的数据源）。repo/versions/download_workers 为旧单仓字段（兼容保留）。repos 为多仓 profile（scripts/build_repo_snapshots.py）：id=检索/API 的 repo 名；host=github|gitcode；min_version=最早版本（可配置，不用最近 N；vllm-ascend 含 rc，其余只 release）；include_rc=true 看护 rc；main_ref 空=自动探测默认分支，每仓常驻 main 快照；每次检索返回 tag 发布日/commit 日期。CANN 固定仓见 docs/analysis/design-multi-project.md；Ascend/pytorch 的 tag 形如 v26.0.0-pytorch2.9.0（torch_npu 2.9.0 对应 v0.18 线），示例 min_version=v26.0.0 取 32 个 release；shmem 走 1.x 版本线，min_version=v1.0.0。",
   "code": {
     "repo": "vllm-project/vllm-ascend",
     "versions": [
@@ -177,7 +177,7 @@
       {"id": "mooncake", "host": "github", "repo": "kvcache-ai/Mooncake", "component": "mooncake", "min_version": "v0.3.8.post1"},
       {"id": "memcache", "host": "gitcode", "repo": "Ascend/memcache", "component": "memcache", "min_version": "v1.0.4"},
       {"id": "memfabric", "host": "gitcode", "repo": "Ascend/memfabric_hybrid", "component": "memfabric", "min_version": "v1.0.8"},
-      {"id": "Ascend/pytorch", "host": "gitcode", "repo": "Ascend/pytorch", "component": "pytorch-ascend", "min_version": ""},
+      {"id": "Ascend/pytorch", "host": "gitcode", "repo": "Ascend/pytorch", "component": "pytorch-ascend", "min_version": "v26.0.0"},
       {"id": "cann/hccl", "host": "gitcode", "repo": "cann/hccl", "component": "cann", "min_version": "v8.5.0"},
       {"id": "cann/hixl", "host": "gitcode", "repo": "cann/hixl", "component": "cann", "min_version": "v8.5.0"},
       {"id": "cann/runtime", "host": "gitcode", "repo": "cann/runtime", "component": "cann", "min_version": "v8.5.0"},
@@ -186,7 +186,7 @@
       {"id": "cann/ops-nn", "host": "gitcode", "repo": "cann/ops-nn", "component": "cann", "min_version": "v8.5.0"},
       {"id": "cann/opbase", "host": "gitcode", "repo": "cann/opbase", "component": "cann", "min_version": "v8.5.0"},
       {"id": "cann/asc-devkit", "host": "gitcode", "repo": "cann/asc-devkit", "component": "cann", "min_version": "v8.5.0"},
-      {"id": "cann/shmem", "host": "gitcode", "repo": "cann/shmem", "component": "cann", "min_version": "v8.5.0"},
+      {"id": "cann/shmem", "host": "gitcode", "repo": "cann/shmem", "component": "cann", "min_version": "v1.0.0"},
       {"id": "cann/asc-tools", "host": "gitcode", "repo": "cann/asc-tools", "component": "cann", "min_version": ""},
       {"id": "cann/oam-tools", "host": "gitcode", "repo": "cann/oam-tools", "component": "cann", "min_version": ""}
     ]

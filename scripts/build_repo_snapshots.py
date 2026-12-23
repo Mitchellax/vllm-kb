@@ -378,14 +378,21 @@ def _git_url(repo: str, git_base: str = DEFAULT_GIT_BASE) -> str:
 
 def _run_git(args, cwd: Optional[Path] = None, timeout: int = 900,
              insecure: bool = False) -> subprocess.CompletedProcess:
-    """执行 git（禁用交互提示；insecure 时跳过 SSL 校验）。测试可 mock 本函数。"""
+    """执行 git（禁用交互提示；insecure 时跳过 SSL 校验）。测试可 mock 本函数。
+
+    - `-c core.longpaths=true`：Windows 上 CANN/ops 仓路径超过 260 字符会导致
+      checkout 失败（实测 ops-transformer `unable to checkout working tree`）；Linux 无副作用。
+    - `GIT_LFS_SKIP_SMUDGE=1`：跳过 LFS 大文件（图片等二进制）拉取，保留指针文件；
+      代码检索只需要源码，避免 LFS 拉取失败/耗时。
+    """
     env = os.environ.copy()
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GIT_LFS_SKIP_SMUDGE", "1")
     if insecure:
         env["GIT_SSL_NO_VERIFY"] = "1"
     try:
         return subprocess.run(
-            ["git", *args],
+            ["git", "-c", "core.longpaths=true", *args],
             cwd=str(cwd) if cwd else None,
             env=env,
             capture_output=True,
