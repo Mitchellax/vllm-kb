@@ -52,9 +52,14 @@ issues、PRs、评论与关联关系。字段与 GitHub 来源大体对应：
 - `repo`：`owner/name`（如 `Ascend/memcache`、`cann/hccl`、`Ascend/pytorch`）；
 - `token_env`：读取 PAT 的环境变量名（默认 `GITCODE_TOKEN`）；匿名可读但共享限流，
   采集必须带 token（默认 400 次/分、4000 次/时）。**令牌需具备仓库/Issue/PR 读取
-  权限**：实测只有 `read_*` scope 的令牌 `/user` 返回 200、但所有 `/repos/...`
-  返回 403；换成含 `all_repository/all_issue/all_pr` 的令牌后仓库端点正常。
-  遇到 403 先检查令牌 scope（`X-OAuth-Scopes` 响应头），不是换 header；
+  权限**：实测旧令牌（`read_*` scope，且「配置访问令牌的生效范围」非空）`/user`
+  返回 200、但所有 `/repos/...` 返回 403；新令牌（`all_repository/all_issue/all_pr`
+  等 `all_*` scope，生效范围留空「未选择」）后 `Ascend/memcache`、`cann/hccl`、
+  `Ascend/pytorch` 均 200。遇到 403 先查 `X-OAuth-Scopes` 与令牌生效范围，不是换 header；
+- **令牌的「生效范围」与 repo 路径命名空间是两回事**：令牌页「配置访问令牌的生效
+  范围（选择组织/个人）」是令牌可见范围；实测选定组织/个人后，对域外**公开**仓的
+  API 请求仍会 403，与页面「令牌始终可以读取所有公开的项目」的提示不一致。
+  建议令牌生效范围留空「未选择」，并给 `all_*` 读权限；
 - **`repo` 必须是 `owner/name`**（如 `Ascend/memcache`、`cann/hccl`、`Ascend/pytorch`）：
   GitCode API 路径的命名空间不能省，省掉会 404 `Route Not Found`，不是权限问题；
 - 主动限速 `max_requests_per_minute` / `max_requests_per_hour`：默认 **180/分、
