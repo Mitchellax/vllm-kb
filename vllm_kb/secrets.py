@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Optional
 if TYPE_CHECKING:
     from .config import AppConfig
 
-SECRET_KEYS = ("EMBEDDING_API_KEY", "OCR_API_KEY", "GITHUB_TOKEN")
+SECRET_KEYS = ("EMBEDDING_API_KEY", "OCR_API_KEY", "GITHUB_TOKEN", "GITCODE_TOKEN")
 
 
 def secrets_path(cfg: Optional["AppConfig"] = None) -> Path:

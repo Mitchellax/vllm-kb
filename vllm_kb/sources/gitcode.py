@@ -36,6 +36,8 @@ class GitcodeSource(BaseSource):
         "request_timeout_seconds": "单请求超时秒",
         "max_retries": "服务端错误/限流/传输错误重试次数",
         "retry_backoff_seconds": "重试退避基数秒（指数退避）",
+        "max_requests_per_minute": "主动限速：每分钟最多请求数（默认 180；官方默认上限 400/分；0=不启用）",
+        "max_requests_per_hour": "主动限速：每小时最多请求数（默认 2400；官方默认上限 4000/时；0=不启用）",
         "raw_dir": "原始数据目录（默认 data/raw/{id}）",
         "checkpoint_file": "断点文件（默认 data/checkpoints/{id}.json）",
         "insecure": "跳过 SSL 证书校验（自签环境）",

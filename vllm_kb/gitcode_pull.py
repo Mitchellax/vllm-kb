@@ -45,6 +45,7 @@ import json
 import os
 import re
 import time
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -290,6 +291,12 @@ class GitcodePuller:
         self.max_retries = max(0, int(source.get("max_retries", 3) or 0))
         backoff = source.get("retry_backoff_seconds", 5)
         self.retry_backoff_seconds = 5 if backoff is None else backoff
+        # 主动限速（2026-12）：官方默认 400/分、4000/时；留余量，默认 180/分、2400/时。
+        # 0 = 不启用（不建议：限流靠 429 事后退避会拖慢全量）。
+        self.max_requests_per_minute = max(0, int(source.get("max_requests_per_minute", 180) or 0))
+        self.max_requests_per_hour = max(0, int(source.get("max_requests_per_hour", 2400) or 0))
+        self._min_times: deque[float] = deque()
+        self._hour_times: deque[float] = deque()
         # raw/checkpoint 路径：提供 app_cfg 时经 AppConfig.resolve 解析（支持
         # VLLM_KB_DATA_ROOT 数据根重定向）；未提供时保持 project_root 直拼形态。
         self.app_cfg = app_cfg
@@ -313,6 +320,28 @@ class GitcodePuller:
         self.base = self.api_base.rstrip("/")
 
     # ---------------- HTTP 与限流 ----------------
+
+    def _throttle(self) -> None:
+        """主动令牌桶限速（滑动窗口）：分钟/小时两个窗口都留余量，宁慢勿 429。"""
+        if not self.max_requests_per_minute and not self.max_requests_per_hour:
+            return
+        while True:
+            now = time.time()
+            while self._min_times and self._min_times[0] <= now - 60:
+                self._min_times.popleft()
+            while self._hour_times and self._hour_times[0] <= now - 3600:
+                self._hour_times.popleft()
+            waits: list[float] = []
+            if self.max_requests_per_minute and len(self._min_times) >= self.max_requests_per_minute:
+                waits.append(self._min_times[0] + 60 - now)
+            if self.max_requests_per_hour and len(self._hour_times) >= self.max_requests_per_hour:
+                waits.append(self._hour_times[0] + 3600 - now)
+            if not waits:
+                break
+            time.sleep(max(0.05, min(max(waits), 30.0)))
+        t = time.time()
+        self._min_times.append(t)
+        self._hour_times.append(t)
 
     def _sleep_for_rate_limit(self, r, attempt: int = 0) -> None:
         """限流等待：Retry-After > X-RateLimit-Reset > 指数退避（retry_backoff * 2^attempt）。"""
@@ -344,6 +373,7 @@ class GitcodePuller:
         """
         note = ""
         for attempt in range(self.max_retries + 1):
+            self._throttle()
             try:
                 r = self.session.request("GET", url, params=params,
                                          timeout=self.request_timeout_seconds)
