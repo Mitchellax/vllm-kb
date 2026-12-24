@@ -131,7 +131,7 @@
       "enabled": false
     }
   ],
-  "_comment_embedding": "强制 API：OpenAI 兼容 /embeddings 端点（本地 embedding 不做，部署复杂）；base_url 指向其他服务器的 vLLM 部署（可写裸 ip:port，如 10.0.0.5:8000/v1，会自动补 http://；https 需显式写全）。api_key 与 api_key_env 二选一（key 可经审核工作台写入 data/secrets.local.json）。provider=echo 仅离线演示（效果粗糙）。max_input_chars 超长截断。",
+  "_comment_embedding": "强制 API：OpenAI 兼容 /embeddings 端点（本地 embedding 不做，部署复杂）；base_url 指向其他服务器的 vLLM 部署（可写裸 ip:port，如 10.0.0.5:8000/v1，会自动补 http://；https 需显式写全）。api_key 与 api_key_env 二选一（key 可经审核工作台写入 data/secrets.local.json）。provider=echo 仅离线演示（效果粗糙）。max_input_chars 超长截断。concurrency=并发请求批数（默认 4）；max_requests_per_minute/max_tokens_per_minute=主动限流（0=不启用；按 provider 控制台留余量填写，如 SiliconFlow L0 bge-m3 2000 RPM/500k TPM 可配 1800/450000）；embedding 结果按批顺序返回。",
   "embedding": {
     "provider": "openai_compatible",
     "base_url": "https://api.siliconflow.cn/v1",
@@ -140,6 +140,9 @@
     "model": "BAAI/bge-m3",
     "dimensions": 1024,
     "batch_size": 32,
+    "concurrency": 4,
+    "max_requests_per_minute": 0,
+    "max_tokens_per_minute": 0,
     "max_input_chars": 12000,
     "timeout_seconds": 60,
     "max_retries": 3

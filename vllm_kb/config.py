@@ -98,6 +98,13 @@ class EmbeddingCfg(BaseModel):
     model: str = "BAAI/bge-m3"
     dimensions: int = 1024
     batch_size: int = 32
+    # 并发请求数（OpenAI 兼容端点；bge-m3 单请求约 6~7s，串行吞吐低）。
+    # 与 max_requests_per_minute / max_tokens_per_minute 配合，避免打穿 provider 限流。
+    concurrency: int = 4
+    # 主动限流（0=不启用；按 provider 控制台填，留余量）：如 SiliconFlow L0
+    # BAAI/bge-m3 为 2000 RPM / 500k TPM，建议 1800 / 450000。
+    max_requests_per_minute: int = 0
+    max_tokens_per_minute: int = 0
     max_input_chars: int = 12000
     timeout_seconds: int = 60
     max_retries: int = 3

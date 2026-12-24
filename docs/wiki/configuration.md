@@ -10,7 +10,7 @@
 |---|---|
 | `project` | 项目名与数据根目录（默认 `data`，相对路径基于项目根） |
 | `sources` | 数据来源列表（顺序即构建优先级），见 [sources.md](sources.md)；图片 OCR 字段见 [ocr.md](ocr.md)。**每个来源类型认识的配置键**以适配器的 `CONFIG_KEYS` 声明为准（`vllm_kb/sources/` 各模块，如 github 23 键、image 15 个 `ocr_*` 键）——config 里出现未声明键会在构建时打"可能是拼写错误"告警 |
-| `embedding` | 向量嵌入端点（OpenAI 兼容 `/v1/embeddings`）：地址、模型（默认 bge-m3）、维度、批量与超时 |
+| `embedding` | 向量嵌入端点（OpenAI 兼容 `/v1/embeddings`）：地址、模型（默认 bge-m3）、维度、批量与超时；`concurrency`（并发批数，默认 4）、`max_requests_per_minute` / `max_tokens_per_minute`（主动限流，0=不启用；按 provider 控制台留余量，如 SiliconFlow L0 bge-m3 2000 RPM/500k TPM 可配 1800/450000）；多批并发但结果按序返回 |
 | `chunking` | 分块尺寸与重叠（默认 4000/200 字符） |
 | `storage` | 各存储产物的路径（向量库、SQLite、canonical、代码仓、图、审核库、缓存） |
 | `code` | 代码快照来源仓与版本策略：`repos[]` 多仓 profile（`id/host/repo/min_version/include_rc/main_ref/index_dirs` 等；**最早版本**下限，不用最近 N；`vllm-ascend` 含 rc，其余只 release；每仓常驻 `main` 分支）；旧 `repo/versions/download_workers` 兼容保留 |

@@ -349,9 +349,34 @@ def ingest_docs(
             vector_store.add_items(pending_adds)
             pending_adds.clear()
 
+    # ---- 批量 meta 刷新：meta_refresh 不做嵌入，但旧实现逐文档 update_doc_meta
+    #      （LanceDB 每条 update 一个版本文件，0.4s/条 → 数万条要数小时）。
+    #      改为攒批 merge_insert，只更新 meta_json；SQLite 仍在逐文档 upsert。 ----
+    pending_meta_updates: list[tuple[str, dict]] = []
+    _META_FLUSH_ROWS = 5000
+
+    def _flush_meta() -> None:
+        if not pending_meta_updates:
+            return
+        if hasattr(vector_store, "update_chunk_meta_batch"):
+            vector_store.update_chunk_meta_batch(pending_meta_updates)
+        else:  # 兼容自定义后端：按 doc 聚合回退
+            by_doc: dict[str, dict] = {}
+            for _cid, m in pending_meta_updates:
+                by_doc[str(m.get("doc_id") or "")] = m
+            for did, m in by_doc.items():
+                if did:
+                    vector_store.update_doc_meta(did, m)
+        pending_meta_updates.clear()
+
     # ---- 批量嵌入缓冲：embedding API 每次调用都有网络往返，跨文档攒批减少调用次数。
     #      攒够 _EMBED_FLUSH_CHUNKS 个 chunk 就一次 embed_texts（内部再按 batch_size 分批）。 ----
-    _EMBED_FLUSH_CHUNKS = 64  # 64 个 chunk / 32 batch = 2 次 API 调用一批
+    # 让一次 flush 足够喂满并发（concurrency × batch_size），否则并发只能吃到 1~2 个 batch。
+    _EMBED_FLUSH_CHUNKS = max(
+        64,
+        max(1, int(getattr(cfg.embedding, "concurrency", 1) or 1))
+        * max(1, int(cfg.embedding.batch_size or 32)),
+    )
     pending_embed: list = []  # [(KbDocument, list[KbChunk])]
 
     def _flush_embed() -> None:
@@ -413,6 +438,10 @@ def ingest_docs(
         pending_embed.clear()
 
     # ---- 预扫描：分类 跳过 / 仅刷新元数据 / 需嵌入 ----
+    # 存量 doc -> chunk_id 映射（meta_refresh 批量刷新向量 meta 用；新文档直接 add）
+    chunk_ids_by_doc: dict[str, list[str]] = {}
+    for _cid, _did in conn.execute("SELECT chunk_id, doc_id FROM chunks_meta"):
+        chunk_ids_by_doc.setdefault(_did, []).append(_cid)
     existing: dict[str, tuple[str, str]] = {}
     for sid, mh, eh in conn.execute("SELECT source_id, content_hash, embed_hash FROM docs"):
         existing[sid] = (mh, eh)
@@ -464,10 +493,12 @@ def ingest_docs(
                                              ov.get("manual", []))
                     repo = repo_id_for_doc(doc.source_id, doc.extra, cfg)
                     _upsert_docs_row(conn, doc, rel, eh, mh, tags=final_tags, repo=repo)
-                    vector_store.update_doc_meta(
-                        doc.source_id,
-                        chunk_meta(doc, rel, tags=final_tags,
-                                   devices=doc_devices(doc, glossary), repo=repo))
+                    meta = chunk_meta(doc, rel, tags=final_tags,
+                                      devices=doc_devices(doc, glossary), repo=repo)
+                    for _cid in chunk_ids_by_doc.get(doc.source_id, []):
+                        pending_meta_updates.append((_cid, meta))
+                    if len(pending_meta_updates) >= _META_FLUSH_ROWS:
+                        _flush_meta()
                     upsert_auto_snapshot_conn(conn, doc.source_id, doc.tags or [])
                     stats["meta_refresh"] += 1
                     continue
@@ -498,6 +529,7 @@ def ingest_docs(
             samples.append((time.time(), processed))
             _log_progress(processed, total, start_ts, stats, step, samples)
 
+    _flush_meta()    # 收尾：残余批量 meta 更新
     _flush_embed()   # 收尾：嵌入 + 写库残余缓冲
     _flush_vector()  # 收尾：清空残余批量写缓冲
     conn.commit()

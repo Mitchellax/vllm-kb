@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import hashlib
 import math
+import random
+import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import requests
@@ -27,6 +31,12 @@ class EmbeddingClient:
             raise ValueError(f"不支持的 embedding provider: {cfg.provider}")
         if cfg.provider == "openai_compatible" and not cfg.base_url:
             raise ValueError("embedding.base_url 为空")
+        self.concurrency = max(1, int(cfg.concurrency or 1))
+        self.max_requests_per_minute = max(0, int(cfg.max_requests_per_minute or 0))
+        self.max_tokens_per_minute = max(0, int(cfg.max_tokens_per_minute or 0))
+        self._rate_lock = threading.Lock()
+        self._req_times: deque[float] = deque()
+        self._token_times: deque[tuple[float, int]] = deque()
 
     def embed(self, text: str) -> list[float]:
         return self.embed_texts([text])[0]
@@ -34,15 +44,61 @@ class EmbeddingClient:
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        out: list[list[float]] = []
         bs = max(1, self.cfg.batch_size)
-        for i in range(0, len(texts), bs):
-            batch = texts[i : i + bs]
-            if self.cfg.provider == "echo":
-                out.extend(self._embed_echo_batch(batch))
-            else:
-                out.extend(self._embed_api_batch(batch))
+        if self.cfg.provider == "echo" or self.concurrency <= 1:
+            out: list[list[float]] = []
+            for i in range(0, len(texts), bs):
+                batch = texts[i : i + bs]
+                if self.cfg.provider == "echo":
+                    out.extend(self._embed_echo_batch(batch))
+                else:
+                    out.extend(self._embed_api_batch(batch))
+            return out
+        batches = [texts[i : i + bs] for i in range(0, len(texts), bs)]
+        if len(batches) == 1:
+            return self._embed_api_batch(batches[0])
+        # 多批并发：结果按 batch 顺序拼接（provider 响应内再按 index 排序）。
+        workers = min(self.concurrency, len(batches))
+        out = []
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="embed") as ex:
+            futs = [ex.submit(self._embed_api_batch, batch) for batch in batches]
+            for f in futs:
+                out.extend(f.result())
         return out
+
+    # ---------------- 主动限流 ----------------
+
+    def _throttle(self) -> None:
+        """请求/Token 滑动窗口限流（跨线程共享）；值 0 表示该维度不启用。"""
+        if not self.max_requests_per_minute and not self.max_tokens_per_minute:
+            return
+        while True:
+            now = time.time()
+            with self._rate_lock:
+                while self._req_times and self._req_times[0] <= now - 60:
+                    self._req_times.popleft()
+                while self._token_times and self._token_times[0][0] <= now - 60:
+                    self._token_times.popleft()
+                waits: list[float] = []
+                if self.max_requests_per_minute and len(self._req_times) >= self.max_requests_per_minute:
+                    waits.append(self._req_times[0] + 60 - now)
+                if self.max_tokens_per_minute:
+                    used = sum(t for _, t in self._token_times)
+                    if used >= self.max_tokens_per_minute:
+                        waits.append(self._token_times[0][0] + 60 - now)
+                if not waits:
+                    self._req_times.append(now)
+                    return
+            time.sleep(max(0.05, min(max(waits), 30.0)))
+
+    def _record_tokens(self, tokens: int) -> None:
+        if not self.max_tokens_per_minute or tokens <= 0:
+            return
+        now = time.time()
+        with self._rate_lock:
+            self._token_times.append((now, int(tokens)))
+            while self._token_times and self._token_times[0][0] <= now - 60:
+                self._token_times.popleft()
 
     # ---------------- OpenAI 兼容 ----------------
 
@@ -56,21 +112,29 @@ class EmbeddingClient:
         payload = {"model": self.cfg.model, "input": inputs}
         last_exc: Optional[Exception] = None
         for attempt in range(self.cfg.max_retries + 1):
+            self._throttle()
             try:
                 r = requests.post(url, json=payload, headers=headers, timeout=self.cfg.timeout_seconds)
             except requests.RequestException as e:
                 last_exc = e
-                time.sleep(2 ** attempt)
+                time.sleep(min(60, 2 ** attempt) + random.random())
                 continue
             if r.status_code == 200:
                 try:
-                    data = parse_json(r, "embedding API 响应").get("data") or []
+                    body = parse_json(r, "embedding API 响应")
                 except RuntimeError:
                     raise EmbeddingError(f"embedding API 200 响应非 JSON: {r.text[:300]!r}")
+                data = body.get("data") or []
+                usage = body.get("usage") or {}
+                try:
+                    self._record_tokens(int(usage.get("prompt_tokens") or usage.get("total_tokens") or 0))
+                except (TypeError, ValueError):
+                    pass
                 data.sort(key=lambda d: d.get("index", 0))
                 return [d["embedding"] for d in data]
             if r.status_code in (429, 500, 502, 503):
-                time.sleep(2 ** attempt * 3)
+                # 429 可能是 RPM 或 TPM 触发：退避 + 抖动，避免并发同时重试。
+                time.sleep(min(60, 2 ** attempt * 3) + random.random() * 2)
                 continue
             raise EmbeddingError(f"embedding API {r.status_code}: {r.text[:300]}")
         raise EmbeddingError(f"embedding API 重试失败: {last_exc}")

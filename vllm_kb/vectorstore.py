@@ -71,6 +71,14 @@ class BaseVectorStore(ABC):
     def update_doc_meta(self, doc_id: str, meta: dict[str, Any]) -> None:
         """不重新嵌入，只刷新某文档所有 chunk 的元数据（增量入库的 meta_refresh 用）。"""
 
+    def update_chunk_meta_batch(self, updates: list[tuple[str, dict[str, Any]]]) -> None:
+        """批量刷新 chunk 元数据：[(chunk_id, meta)]。
+
+        默认回退到逐 chunk 无操作；Python/LanceDB 后端覆盖。ingest 的 meta_refresh
+        用批量接口避免每条文档一次 LanceDB update（大表下 0.4s/条，数万条约数小时）。
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def search(self, vector: list[float], top_k: int = 10, lane: Optional[str] = None,
                repos: Optional[list[str]] = None) -> list[SearchHit]: ...
@@ -131,6 +139,18 @@ class PythonVectorStore(BaseVectorStore):
         changed = False
         for it in self._items.values():
             if it.meta.get("doc_id") == doc_id:
+                it.meta = dict(meta)
+                changed = True
+        if changed:
+            self._save()
+
+    def update_chunk_meta_batch(self, updates: list[tuple[str, dict[str, Any]]]) -> None:
+        if not updates:
+            return
+        changed = False
+        for cid, meta in updates:
+            it = self._items.get(cid)
+            if it is not None:
                 it.meta = dict(meta)
                 changed = True
         if changed:
@@ -245,6 +265,36 @@ class LanceDBVectorStore(BaseVectorStore):
             where=f"doc_id = '{esc}'",
             values={"meta_json": json.dumps(meta, ensure_ascii=False)},
         )
+
+    def update_chunk_meta_batch(self, updates: list[tuple[str, dict[str, Any]]]) -> None:
+        """批量刷新 chunk meta_json：按 chunk id merge_insert，仅更新 meta_json，
+        保留 text/vector/lane/repo 等列。比逐 doc update 快一个数量级（实测）。"""
+        if self._table is None or not updates:
+            return
+        if len(updates) == 1:
+            cid, meta = updates[0]
+            self._table.update(
+                where=f"id = '{cid.replace(chr(39), chr(39) * 2)}'",
+                values={"meta_json": json.dumps(meta, ensure_ascii=False)},
+            )
+            return
+        import pyarrow as pa
+
+        ids = [str(cid) for cid, _ in updates]
+        metas = [json.dumps(meta, ensure_ascii=False) for _, meta in updates]
+        src = pa.table({
+            "id": pa.array(ids, type=pa.string()),
+            "meta_json": pa.array(metas, type=pa.string()),
+        })
+        try:
+            self._table.merge_insert("id").when_matched_update_all().execute(src)
+        except Exception:
+            # 老版本 lancedb 无 merge_insert：退化为逐条 update（保证正确性）
+            for cid, meta in updates:
+                self._table.update(
+                    where=f"id = '{str(cid).replace(chr(39), chr(39) * 2)}'",
+                    values={"meta_json": json.dumps(meta, ensure_ascii=False)},
+                )
 
     def search(self, vector: list[float], top_k: int = 10, lane: Optional[str] = None,
                repos: Optional[list[str]] = None) -> list[SearchHit]:
