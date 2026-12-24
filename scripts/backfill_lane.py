@@ -44,7 +44,8 @@ def main() -> int:
         rows = tbl.to_arrow().select(["lane"]).to_pylist()
         dist: dict[str, int] = {}
         for r in rows:
-            dist[r] = dist.get(r, 0) + 1
+            v = r["lane"] if isinstance(r, dict) else r
+            dist[v] = dist.get(v, 0) + 1
         print(f"[lane] lane 列已存在，当前分布: {dist}——无需回填")
         return 0
 
@@ -57,7 +58,8 @@ def main() -> int:
     rows = tbl.to_arrow().select(["lane"]).to_pylist()
     dist: dict[str, int] = {}
     for r in rows:
-        dist[r] = dist.get(r, 0) + 1
+        v = r["lane"] if isinstance(r, dict) else r
+        dist[v] = dist.get(v, 0) + 1
     print(f"[lane] 回填完成，分布: {dist}")
     if dist.get("reference", 0) == 0:
         print("[lane] 提示：reference 行数为 0——库里可能没有 doc_* 文档（业务来源未导入）")
