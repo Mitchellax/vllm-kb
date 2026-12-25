@@ -150,6 +150,20 @@ class TestCalendarNoDataLoss(unittest.TestCase):
                 brc.fetch_releases("vllm-project/vllm")
         self.assertIn("不是 release 列表", str(cm.exception))
 
+    def test_gitcode_tags_accept_201_created(self):
+        """GitCode `/tags` 实测返回 201（body 即标签数组），必须按成功处理。"""
+        resp = mock.MagicMock()
+        resp.status_code = 201
+        resp.json.return_value = [
+            {"name": "v9.2.5", "commit": {"date": "2026-10-31T09:36:56.000Z"}},
+            {"name": "v8.5.0", "commit": {"date": "2025-12-01T00:00:00.000Z"}},
+        ]
+        session = mock.MagicMock()
+        session.get.return_value = resp
+        with mock.patch("vllm_kb.net.get_session", return_value=session):
+            tags = brc.fetch_tags("cann/hccl", base="https://api.gitcode.com/api/v5", token="t")
+        self.assertEqual({t["tag"] for t in tags}, {"v9.2.5", "v8.5.0"})
+
     def test_token_header_official_base_only(self):
         """token 只随官方 api.github.com 附加——镜像前缀（第三方）绝不泄凭证。"""
         resp = mock.MagicMock()

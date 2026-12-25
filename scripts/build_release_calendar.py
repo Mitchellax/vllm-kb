@@ -247,7 +247,8 @@ def fetch_tags(repo: str, insecure: bool = False, base: str = DEFAULT_GITCODE_BA
         url = f"{base.rstrip('/')}/repos/{repo}/tags?per_page=100&page={page}"
         try:
             r = s.get(url, timeout=30, headers=headers)
-            if r.status_code != 200:
+            # GitCode `/tags` 实测返回 201 Created（body 即标签数组），按成功处理。
+            if r.status_code not in (200, 201):
                 snippet = (r.text or "").strip().replace("\n", " ")[:160]
                 raise RuntimeError(f"HTTP {r.status_code}: {snippet or '<空响应体>'}")
             body = parse_json(r, f"{repo} tags page {page}")
