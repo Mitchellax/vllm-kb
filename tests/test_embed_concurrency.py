@@ -58,6 +58,15 @@ class TestEmbedConcurrency(unittest.TestCase):
         self.assertEqual(len(out), 3)
         self.assertEqual(len(out[0]), 16)
 
+    def test_clean_input_strips_control_chars(self):
+        cfg = EmbeddingCfg(provider="openai_compatible", base_url="http://example.invalid/v1",
+                           api_key="k", max_input_chars=100)
+        client = EmbeddingClient(cfg)
+        cleaned = client._clean_input("ab\x00cd\x07ef\n\tok\ufffd\u200b")
+        self.assertEqual(cleaned, "abcdef\n\tok")
+        self.assertEqual(client._clean_input(""), " ")
+        self.assertEqual(client._clean_input("\x00\x01"), " ")
+
 
 class TestMetaBatchUpdate(unittest.TestCase):
     def test_lancedb_update_chunk_meta_batch_preserves_other_columns(self):

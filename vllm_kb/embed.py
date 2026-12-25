@@ -24,6 +24,10 @@ class EmbeddingError(RuntimeError):
     pass
 
 
+_CTRL_TRANSLATION = {i: None for i in range(32) if i not in (9, 10, 13)}
+_CTRL_TRANSLATION[127] = None
+
+
 class EmbeddingClient:
     def __init__(self, cfg: EmbeddingCfg):
         self.cfg = cfg
@@ -103,7 +107,9 @@ class EmbeddingClient:
     # ---------------- OpenAI 兼容 ----------------
 
     def _embed_api_batch(self, batch: list[str]) -> list[list[float]]:
-        inputs = [t[: self.cfg.max_input_chars] for t in batch]
+        # 清洗：raw 里偶发 NUL/控制字符（vllm-ascend 等代码类 PR 有 80+ 处），
+        # 直接送 API 会 400 "parameter invalid"；剔除 C0 控制字符（保留 \t\n\r）。
+        inputs = [self._clean_input(t) for t in batch]
         url = self.cfg.base_url.rstrip("/") + "/embeddings"
         headers = {
             "Authorization": f"Bearer {self.cfg.effective_api_key}",
@@ -136,8 +142,29 @@ class EmbeddingClient:
                 # 429 可能是 RPM 或 TPM 触发：退避 + 抖动，避免并发同时重试。
                 time.sleep(min(60, 2 ** attempt * 3) + random.random() * 2)
                 continue
+            if r.status_code == 400:
+                # 400 常见于单条输入超长/非法；拆批定位，单条再截短一次，避免整源回滚。
+                if len(inputs) > 1:
+                    mid = len(inputs) // 2
+                    left = self._embed_api_batch(inputs[:mid])
+                    right = self._embed_api_batch(inputs[mid:])
+                    return left + right
+                text = inputs[0]
+                if len(text) > 2000:
+                    print(f"[embed] 单条 400（len={len(text)}），截短到 2000 字符重试", flush=True)
+                    return self._embed_api_batch([text[:2000]])
+                raise EmbeddingError(
+                    f"embedding API 400（单条 input 长度 {len(text)}，疑似非法字符/超长）: "
+                    f"{r.text[:200]}")
             raise EmbeddingError(f"embedding API {r.status_code}: {r.text[:300]}")
         raise EmbeddingError(f"embedding API 重试失败: {last_exc}")
+
+    def _clean_input(self, text: str) -> str:
+        s = str(text or "")[: self.cfg.max_input_chars]
+        s = s.translate(_CTRL_TRANSLATION)
+        # 去掉替换符/零宽字符；空文本 API 会 400
+        s = s.replace("\ufffd", "").replace("\u200b", "")
+        return s if s.strip() else " "
 
     # ---------------- echo（离线自测） ----------------
 
