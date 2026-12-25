@@ -435,15 +435,14 @@ class SearchEngine:
     def _calendar_for(self, source_id: str) -> Optional[dict]:
         """按文档仓库选日历（分仓文件 release_calendar.{repo_slug}.json，--all-repos 生成）。
 
-        仓库判定用 source_id 的 repo 段（github:vllm-project-xxx:...）；无法判定
-        或文件缺失 -> None（不推导，w_ver 退化为无上界）。
+        仓库判定用 source_id 的 repo 段（github:vllm-project-xxx:... /
+        gitcode:Ascend-pytorch:... / gitcode:cann-hccl:...）；多仓通用，
+        文件缺失 -> None（不推导，w_ver 退化为无上界）。
         """
-        if ":vllm-project-vllm-ascend:" in source_id:
-            slug = "vllm-project-vllm-ascend"
-        elif ":vllm-project-vllm:" in source_id:
-            slug = "vllm-project-vllm"
-        else:
+        m = re.match(r"^(?:github|gitcode):([^:]+):", source_id or "")
+        if not m:
             return None
+        slug = m.group(1)
         if slug not in self._calendar_cache:
             self._calendar_cache[slug] = load_release_calendar(
                 self.cfg.resolve(f"data/compatibility/release_calendar.{slug}.json")

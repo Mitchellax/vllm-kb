@@ -254,6 +254,12 @@ class TestQueryTimeSpanMax(unittest.TestCase):
         "release_calendar.vllm-project-vllm.json": {
             "v0.12.1": datetime(2026, 1, 10, tzinfo=UTC),
         },
+        "release_calendar.Ascend-pytorch.json": {
+            "v26.0.0": datetime(2026, 1, 20, tzinfo=UTC),
+        },
+        "release_calendar.cann-hccl.json": {
+            "v9.2.5": datetime(2026, 4, 1, tzinfo=UTC),
+        },
     }
 
     def setUp(self):
@@ -293,7 +299,11 @@ class TestQueryTimeSpanMax(unittest.TestCase):
             {"v0.18.0", "v0.19.0"},
         )
         self.assertEqual(set(engine._calendar_for("github:vllm-project-vllm:issue:9")), {"v0.12.1"})
+        # 多仓通用：GitCode 新仓按 source_id 的 repo slug 选自己的日历
+        self.assertEqual(set(engine._calendar_for("gitcode:Ascend-pytorch:issue:1")), {"v26.0.0"})
+        self.assertEqual(set(engine._calendar_for("gitcode:cann-hccl:pr:9")), {"v9.2.5"})
         self.assertIsNone(engine._calendar_for("github:some-other-org:issue:1"))
+        self.assertIsNone(engine._calendar_for("doc_pdf:manual:1"))
 
     def test_span_max_derived_at_query_time_for_scoring(self):
         """resolved 2026-02-10 -> 上界 v0.18.0（查询期现算）：目标版本 >0.18.0 降权，<=0.18.0 满权。"""
