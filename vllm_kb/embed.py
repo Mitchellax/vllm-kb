@@ -117,6 +117,7 @@ class EmbeddingClient:
         }
         payload = {"model": self.cfg.model, "input": inputs}
         last_exc: Optional[Exception] = None
+        last_status: Optional[int] = None
         for attempt in range(self.cfg.max_retries + 1):
             self._throttle()
             try:
@@ -140,6 +141,7 @@ class EmbeddingClient:
                 return [d["embedding"] for d in data]
             if r.status_code in (429, 500, 502, 503):
                 # 429 可能是 RPM 或 TPM 触发：退避 + 抖动，避免并发同时重试。
+                last_status = r.status_code
                 time.sleep(min(60, 2 ** attempt * 3) + random.random() * 2)
                 continue
             if r.status_code == 400:
@@ -157,7 +159,8 @@ class EmbeddingClient:
                     f"embedding API 400（单条 input 长度 {len(text)}，疑似非法字符/超长）: "
                     f"{r.text[:200]}")
             raise EmbeddingError(f"embedding API {r.status_code}: {r.text[:300]}")
-        raise EmbeddingError(f"embedding API 重试失败: {last_exc}")
+        raise EmbeddingError(
+            f"embedding API 重试失败（最后状态 {last_status if last_status is not None else '无响应'}）: {last_exc}")
 
     def _clean_input(self, text: str) -> str:
         s = str(text or "")[: self.cfg.max_input_chars]
