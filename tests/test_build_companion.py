@@ -2350,5 +2350,39 @@ class TestBuildRowsBuildInfo(unittest.TestCase):
         self.assertFalse(bm._VERSION_VALID_RE.match("latest"))
 
 
+class TestCompanionOverrides(unittest.TestCase):
+    """config/companion_overrides.json：0day 分支镜像的人工补齐行。"""
+
+    def test_apply_overrides_adds_and_merges_nonempty_fields(self):
+        rows = [
+            {"vllm-ascend": "v0.35.0rc1", "vllm": "0.35.0", "pytorch": "", "components": {}},
+            {"vllm-ascend": "DeepSeekV4-flash-0731", "vllm": "0.25.1", "pytorch": ""},
+        ]
+        overrides = [
+            {"vllm-ascend": "DeepSeekV4-flash-0731", "pytorch": "2.10.0",
+             "pytorch-ascend": "2.10.0.post2", "components": {"torch": {"version": "2.10.0"}}},
+            {"vllm-ascend": "new-0day", "vllm": "0.99.0", "pytorch": "9.9.9"},
+        ]
+        out = bm.apply_companion_overrides(rows, overrides)
+        by = {r["vllm-ascend"]: r for r in out}
+        self.assertEqual(by["DeepSeekV4-flash-0731"]["vllm"], "0.25.1", "原字段保留")
+        self.assertEqual(by["DeepSeekV4-flash-0731"]["pytorch"], "2.10.0")
+        self.assertEqual(by["DeepSeekV4-flash-0731"]["pytorch-ascend"], "2.10.0.post2")
+        self.assertEqual(by["DeepSeekV4-flash-0731"]["components"]["torch"]["version"], "2.10.0")
+        self.assertEqual(by["new-0day"]["vllm"], "0.99.0", "不存在的行追加")
+        self.assertEqual(by["v0.35.0rc1"]["pytorch"], "", "无关行不改")
+
+    def test_overrides_file_is_valid_json_and_has_deepseek_row(self):
+        path = bm._overrides_path()
+        self.assertTrue(path.exists(), f"缺少 {path}")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        rows = {r["vllm-ascend"]: r for r in data["rows"]}
+        row = rows["DeepSeekV4-flash-0731"]
+        self.assertEqual(row["pytorch"], "2.10.0")
+        self.assertEqual(row["pytorch-ascend"], "2.10.0.post2")
+        self.assertEqual(row["vllm_ascend_ref"], "releases/v0.25.1rc")
+        self.assertEqual(row["vllm_ascend_commit"], "50e0ce60849a7b6fe6f94e1de085b6fc06e7006d")
+
+
 if __name__ == "__main__":
     unittest.main()

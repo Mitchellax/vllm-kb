@@ -95,6 +95,10 @@ class CompanionRow(BaseModel):
     # ---- commit 溯源（矩阵自动写入；旧矩阵无这些字段时留空）----
     vllm_commit: str = ""        # vllm 代码 commit（官方仓 tag 解析；fork 行同 vllm_sha）
     vllm_commit_date: str = ""   # 上述 commit 的提交日期（ISO-8601）
+    # vllm-ascend 自身版本/分支/commit（0day/分支镜像；从镜像源码层或 dist-info 补齐）
+    vllm_ascend_version: str = ""  # 包版本（如 0.19.1rc2.dev1265+g50e0ce608，可能受浅克隆 tag 影响）
+    vllm_ascend_ref: str = ""      # 分支/ref（如 releases/v0.25.1rc）
+    vllm_ascend_commit: str = ""   # vllm-ascend commit SHA
     image_created: str = ""      # 镜像最后推送时间（ISO-8601 UTC）
     vllm_repo: str = ""          # fork 仓 owner/name
     vllm_ref: str = ""           # fork 分支

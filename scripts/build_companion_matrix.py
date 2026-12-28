@@ -1956,6 +1956,7 @@ _FIELD_ORDER = [
     "vllm-ascend", "vllm", "cann", "pytorch", "pytorch-ascend", "npu-driver",
     "vllm_repo", "vllm_ref", "vllm_base", "vllm_sha",
     "vllm_commit", "vllm_commit_date", "image_digest", "image_created",
+    "vllm_ascend_version", "vllm_ascend_ref", "vllm_ascend_commit",
     "platform", "tag", "platforms", "components",
     "install_method", "source_url", "evidence",
     "notes", "source",
@@ -2005,6 +2006,39 @@ def merge_with_manual(auto_rows: list[dict], manual_rows: list[dict]) -> list[di
             merged.append(m)
     merged.sort(key=lambda r: r["vllm-ascend"])
     return merged
+
+
+def _overrides_path() -> Path:
+    """仓库内跟踪的人工补齐行（不随 data/ 忽略；部署/重跑矩阵时自动合并）。"""
+    return Path(__file__).resolve().parent.parent / "config" / "companion_overrides.json"
+
+
+def apply_companion_overrides(rows: list[dict], overrides: list[dict]) -> list[dict]:
+    """把 config/companion_overrides.json 的非空字段叠加到手工行。
+
+    - 已有同 key 行：逐字段覆盖（非空值优先），保留原行其它字段；
+    - 无同 key 行：追加。
+    这样 DeepSeekV4-flash-0731 这类 0day 分支镜像的版本证据（从镜像源码层/
+    dist-info 人工核对）不会在下次重建矩阵时丢失。
+    """
+    by_key = {str(r.get("vllm-ascend") or ""): r for r in rows}
+    out = list(rows)
+    for ov in overrides or []:
+        if not isinstance(ov, dict):
+            continue
+        key = str(ov.get("vllm-ascend") or "")
+        if not key:
+            continue
+        base = by_key.get(key)
+        if base is None:
+            new = dict(ov)
+            out.append(new)
+            by_key[key] = new
+            continue
+        for k, v in ov.items():
+            if v not in ("", None, {}, []):
+                base[k] = v
+    return out
 
 
 def _row_field_value(row: dict, field: str) -> str:
@@ -2172,6 +2206,14 @@ def main() -> None:
     manual_rows: list[dict] = []
     if matrix_path.exists():
         manual_rows = json.loads(matrix_path.read_text(encoding="utf-8")).get("rows", []) or []
+    ov_path = _overrides_path()
+    if ov_path.exists():
+        try:
+            ov_rows = json.loads(ov_path.read_text(encoding="utf-8")).get("rows", []) or []
+            manual_rows = apply_companion_overrides(manual_rows, ov_rows)
+            print(f"[matrix] 合并仓库内人工补齐 {len(ov_rows)} 行（{ov_path.name}）", flush=True)
+        except Exception as e:   # noqa: BLE001 —— 补齐文件坏了不影响自动矩阵
+            print(f"[matrix] 读取 {ov_path} 失败，忽略：{e}", flush=True)
     print(f"[matrix] 现有手工行 {len(manual_rows)} 条（非空字段将优先保留）", flush=True)
 
     # 1) quay tag
