@@ -78,6 +78,12 @@ v5 Releases 列表，版本日历由 `/tags` 的 commit 日期生成（`scripts/
 默认 `enabled: false`，按需打开。`memfabric` 只记录镜像 build-info 的
 `memfabric-hybrid`；Mooncake 侧的 memfabric 是环境变量，不单独建模。
 
+**Triton-Ascend**（2026-12 新增，强需求）：活跃仓是 GitHub
+`triton-lang/triton-ascend`（source id `triton-ascend`，component
+`triton-ascend`）；GitCode `Ascend/triton-ascend` 已迁移并停止更新，仅历史参考。
+代码 profile `min_version=v3.2.0`（当前 release v3.2.0~v3.6.0.post4）；检索用
+`--repo triton-ascend`。
+
 ## 业务来源导入
 
 文件型来源把"一个文件"当作"一篇文档"，统一约定：文件被发现后复制进

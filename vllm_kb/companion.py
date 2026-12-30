@@ -32,6 +32,7 @@ _COMPONENT_ALIAS_GROUPS = (
     ("pytorch-ascend", "pytorch_ascend", "torch_npu", "torch-npu", "framework_pt_adapter"),
     ("pytorch", "torch"),
     ("npu-driver", "npu_driver"),
+    ("triton-ascend", "triton_ascend"),
 )
 _COMPONENT_ALIASES: dict[str, tuple[str, ...]] = {}
 for _group in _COMPONENT_ALIAS_GROUPS:

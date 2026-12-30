@@ -1,5 +1,5 @@
 """组件定义与版本提取：vllm / vllm-ascend / cann / pytorch / pytorch-ascend / npu-driver /
-mooncake / memcache / memfabric。
+mooncake / memcache / memfabric / triton-ascend。
 
 知识库主要服务于 vllm-ascend 故障排查，需要在这几个组件之间建立配套关系：
 - 每个知识文档（KbDocument）标记主组件 component 与主组件版本（version_span）；
@@ -15,7 +15,7 @@ import re
 
 # 规范组件名（配套矩阵 JSON 与查询组件名统一使用这些）
 COMPONENTS = ["vllm", "vllm-ascend", "cann", "pytorch", "pytorch-ascend", "npu-driver",
-              "mooncake", "memcache", "memfabric"]
+              "mooncake", "memcache", "memfabric", "triton-ascend"]
 
 # 每个组件：别名列表（处理顺序决定歧义）+ 版本正则。
 # vllm 系要求 0.x.y 完整 semver（vLLM/vllm-ascend 版本线永远是 0.x），
@@ -42,6 +42,9 @@ _COMPONENT_SPECS: dict[str, tuple[list[str], str]] = {
                  r"1\.\d+(?:\.\d+)?(?:\.?post\d+)?"),
     "memfabric": (["memfabric", "memfabric-hybrid", "memfabric_hybrid"],
                   r"1\.\d+(?:\.\d+)?(?:\.?post\d+)?"),
+    # triton-ascend：3.x（3.2.1 / 3.6.0.post4；允许 +dev 本地后缀，提取核心版本）
+    "triton-ascend": (["triton-ascend", "triton_ascend", "triton ascend"],
+                      r"\d+\.\d+(?:\.\d+)?(?:\.?post\d+)?"),
 }
 
 # 预编译：每个组件取最长别名优先（如 "pytorch-ascend" 先于 "pytorch"/"torch"）
@@ -97,6 +100,8 @@ def default_component_for_repo(repo: str) -> str:
         return "memcache"
     if "memfabric" in slug:
         return "memfabric"
+    if "triton-ascend" in slug or "triton_ascend" in slug:
+        return "triton-ascend"
     if "cann" in slug:
         return "cann"
     if "pytorch" in slug:
